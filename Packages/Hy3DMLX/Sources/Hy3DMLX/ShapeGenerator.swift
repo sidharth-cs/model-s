@@ -21,8 +21,8 @@ public final class ShapeGenerator {
     public init(weightsURL: URL, dtype: DType = .float16, quantize: Int = 0,
                 numLatents: Int = 512, cacheLimitMB: Int = 256) throws {
         MLX.Memory.cacheLimit = cacheLimitMB * 1024 * 1024    // keep the buffer cache off the jetsam limit
-        let cfg = Self.readConfig(weightsURL)                 // per-model DiT shape (mini / 2.0 / turbo)
-        let weights = try loadArrays(url: weightsURL)
+        let cfg = Self.readConfig(weightsURL)                 // per-model DiT shape (mini / 2.0 / turbo / 2.1)
+        let weights = try Self.loadCheckpoint(weightsURL)
         let condPrefix = "conditioner.main_image_encoder.model."
         var dw: [String: MLXArray] = [:], vw: [String: MLXArray] = [:], nw: [String: MLXArray] = [:]
         for (k, v) in weights {
@@ -79,6 +79,25 @@ public final class ShapeGenerator {
         let plain: PlainSpec?
         let dinoLayers: Int
         let dinoHeads: Int
+    }
+
+    /// One combined safetensors, or the split 2.1 bundle (dit + vae + image encoder)
+    /// sitting next to `config.yaml`.
+    static func loadCheckpoint(_ weightsURL: URL) throws -> [String: MLXArray] {
+        let dir = weightsURL.deletingLastPathComponent()
+        let dit = dir.appendingPathComponent("dit.safetensors")
+        guard FileManager.default.fileExists(atPath: dit.path) else {
+            return try loadArrays(url: weightsURL)
+        }
+        var merged: [String: MLXArray] = [:]
+        for name in ["dit.safetensors", "vae.safetensors", "image_encoder.safetensors"] {
+            let arrays = try loadArrays(url: dir.appendingPathComponent(name))
+            for (key, value) in arrays {
+                guard let mapped = Shape21Layout.storageKey(file: name, tensor: key) else { continue }
+                merged[mapped] = value
+            }
+        }
+        return merged
     }
 
     /// Parse the per-model shape params from the checkpoint's sibling `config.yaml`

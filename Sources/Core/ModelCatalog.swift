@@ -95,15 +95,19 @@ enum ModelCatalog {
         CatalogModel(
             id: .shape21,
             displayName: "Shape · 2.1",
-            detail: "Hunyuan3D 2.1 · 3.3B MoE · import the converted weights",
-            repo: "zimengxiong/hunyuan3d-mlx-shape-21",
-            revision: nil,
+            detail: "Hunyuan3D 2.1 · 3.3B MoE · downloaded in Models",
+            repo: "dgrauet/hunyuan3d-2.1-mlx",
+            revision: "5b1cf9ae1114c0b046d9385fd4f5ac6570df5287",
             files: [
+                // Written from the app bundle; the weight files come from Hugging Face.
                 CatalogFile(path: "config.yaml", bytes: 495,
                             sha256: "f373de10b2bc780d5b90a9d2c9a193f802dc802140314d19d6a00b270ae81b33"),
-                // No hosted single-file 2.1 bundle. Import supplies this file;
-                // sha256 "import" accepts any non-empty checkpoint of this name.
-                CatalogFile(path: "model.fp16.safetensors", bytes: 0, sha256: "import"),
+                CatalogFile(path: "dit.safetensors", bytes: 6_101_598_440,
+                            sha256: "eea6662cc5e153e5e71150f96c3e0b7a8bbe68261b15f1225819b16d64a7337b"),
+                CatalogFile(path: "vae.safetensors", bytes: 655_540_754,
+                            sha256: "4444711b3739806fb3755b0a5cf7e11e56922a6f862b147ef814d858e075624c"),
+                CatalogFile(path: "image_encoder.safetensors", bytes: 608_791_514,
+                            sha256: "a15bafe34efdd009f950d3a1f08c89f37c57c41ebc06bf396e0b46e682380369"),
             ]),
         CatalogModel(
             id: .paintSmall,
@@ -162,7 +166,7 @@ enum ModelCatalog {
     /// Best quality: large pair (~13.6 GB).
     static let bestQuality: Set<ModelID> = [.shapeLarge, .paintLarge]
     /// Everything (~21.3 GB).
-    /// The four hosted checkpoints. Shape 2.1 is import-only and stays out of this set.
+    /// The original four checkpoints. Shape 2.1 is installed from Models on its own.
     static let everything: Set<ModelID> = [.shapeSmall, .shapeLarge, .paintSmall, .paintLarge]
 
     static func totalBytes(of models: Set<ModelID>) -> Int64 {

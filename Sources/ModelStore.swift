@@ -64,7 +64,10 @@ enum ModelStore {
     /// nil unless the model is fully installed.
     static func shapeWeightsFile(for model: ShapeModel) -> URL? {
         guard isInstalled(model.modelID) else { return nil }
-        return installDir(for: model.modelID).appendingPathComponent("model.fp16.safetensors")
+        let dir = installDir(for: model.modelID)
+        // 2.1 is the split Hugging Face bundle. The loader reads the siblings.
+        let name = model == .v21 ? "dit.safetensors" : "model.fp16.safetensors"
+        return dir.appendingPathComponent(name)
     }
 
     /// The weights root handed to the vendored `PaintPipeline`. The pipeline

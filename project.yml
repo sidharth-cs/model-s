@@ -79,6 +79,7 @@ targets:
       # their own copies; the test bundle does not link those packages.
       - Packages/HunyuanPaintMLX/Sources/HunyuanPaintMLX/PaintQuant.swift
       - Packages/Hy3DMLX/Sources/Hy3DMLX/PlainDiTSchedule.swift
+      - Packages/Hy3DMLX/Sources/Hy3DMLX/Shape21Layout.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.ModelrTests

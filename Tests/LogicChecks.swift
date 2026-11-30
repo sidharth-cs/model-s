@@ -128,10 +128,28 @@ func runPlainScheduleChecks() throws {
     try check(PlainDiTSchedule.usesMoE(layer: 20, depth: 21, moeLayers: 6), "the final block is MoE")
 
     let shape21 = ModelCatalog.model(.shape21)
-    try check(shape21.files.contains { $0.path == "config.yaml" && $0.sha256 != "import" },
-              "2.1 config is pinned")
-    try check(shape21.files.contains { $0.path == "model.fp16.safetensors" && $0.acceptsAnyPayload },
-              "2.1 weights are imported")
-    try check(!ModelCatalog.everything.contains(.shape21), "onboarding everything stays the hosted four")
+    try checkEqual(shape21.repo, "dgrauet/hunyuan3d-2.1-mlx")
+    let dit = shape21.files.first { $0.path == "dit.safetensors" }
+    try check(dit?.acceptsAnyPayload == false, "2.1 DiT is a pinned download")
+    try check(shape21.files.contains { $0.path == "vae.safetensors" && !$0.acceptsAnyPayload },
+              "2.1 VAE is a pinned download")
+    try check(shape21.files.contains { $0.path == "image_encoder.safetensors" && !$0.acceptsAnyPayload },
+              "2.1 image encoder is a pinned download")
+    if let dit {
+        let url = shape21.remoteURL(for: dit).absoluteString
+        try check(url.contains("dgrauet/hunyuan3d-2.1-mlx/resolve/5b1cf9ae1114c0b046d9385fd4f5ac6570df5287/dit.safetensors"),
+                  url)
+    }
+    try checkEqual(
+        Shape21Layout.storageKey(file: "dit.safetensors", tensor: "dit.blocks.0.attn1.to_q.weight"),
+        "model.blocks.0.attn1.to_q.weight")
+    try checkEqual(
+        Shape21Layout.storageKey(file: "vae.safetensors", tensor: "vae.post_kl.weight"),
+        "vae.post_kl.weight")
+    try checkEqual(
+        Shape21Layout.storageKey(file: "image_encoder.safetensors",
+                                 tensor: "image_encoder.embeddings.cls_token"),
+        "conditioner.main_image_encoder.model.embeddings.cls_token")
+    try check(!ModelCatalog.everything.contains(.shape21), "onboarding everything stays the original four")
     try checkEqual(ShapeModel(modelID: .shape21), .v21)
 }
