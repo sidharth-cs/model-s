@@ -4,7 +4,14 @@ import MLX
 /// Weight dictionary keyed by the Python MLX module path (e.g. "decoder.conv_in.weight").
 public struct W {
     public let d: [String: MLXArray]
-    public init(_ d: [String: MLXArray]) { self.d = d }
+    /// 0 = fp16/fp32 linears. 4 or 8 = packed linears that carry `.weight.scales`.
+    public let quantBits: Int
+    public let quantGroup: Int
+    public init(_ d: [String: MLXArray], quantBits: Int = 0, quantGroup: Int = PaintQuant.groupSize) {
+        self.d = d
+        self.quantBits = quantBits
+        self.quantGroup = quantGroup
+    }
     @inline(__always) public func a(_ k: String) -> MLXArray { d[k]! }
     @inline(__always) public func has(_ k: String) -> Bool { d[k] != nil }
 }
@@ -37,8 +44,17 @@ public enum L2D {
     }
 
     /// nn.Linear: weight [out,in]; y = x @ wᵀ + b.
+    /// A packed linear (`.weight` + `.weight.scales`) uses quantized matmul.
     public static func linear(_ x: MLXArray, _ w: W, _ p: String) -> MLXArray {
-        var y = matmul(x, w.a("\(p).weight").transposed(1, 0))
+        let key = "\(p).weight"
+        if (w.quantBits == 4 || w.quantBits == 8),
+           w.has("\(key).scales"), let biases = w.d["\(key).biases"] {
+            var y = quantizedMatmul(x, w.a(key), scales: w.a("\(key).scales"), biases: biases,
+                                    transpose: true, groupSize: w.quantGroup, bits: w.quantBits)
+            if let b = w.d["\(p).bias"] { y = y + b }
+            return y
+        }
+        var y = matmul(x, w.a(key).transposed(1, 0))
         if let b = w.d["\(p).bias"] { y = y + b }
         return y
     }

@@ -53,10 +53,14 @@ struct PaintSettingsPopover: View {
     private func normal(_ p: Project) -> some View {
         steppedRow(title: "Texture quality", value: p.paintQuality.label, detail: p.paintQuality.detail,
                    index: qualityIndex, count: PaintQuality.ordered.count, low: "Fast", high: "Best")
+        Divider()
+        memoryRow(p)
     }
 
     @ViewBuilder
     private func advanced(_ p: Project) -> some View {
+        memoryRow(p)
+        Divider()
         valueRow(title: "Diffusion steps", value: "\(p.paintSteps)", binding: stepsBinding,
                  range: 4...30, detail: "More steps = cleaner views, slower")
         Divider()
@@ -77,6 +81,11 @@ struct PaintSettingsPopover: View {
         }
         Divider()
         seedRow(p)
+    }
+
+    private func memoryRow(_ p: Project) -> some View {
+        steppedRow(title: "Memory", value: p.paintQuant.label, detail: p.paintQuant.detail,
+                   index: quantIndex, count: Quantization.ordered.count, low: "Smaller", high: "Best")
     }
 
     /// Paint seed (§3: every paint version records its seed; pin to reproduce). The
@@ -157,6 +166,10 @@ struct PaintSettingsPopover: View {
     private var modelBinding: Binding<PaintModel> {
         Binding(get: { store.project(projectID)?.paintModel ?? .small },
                 set: { store.setPaintModel($0, for: projectID) })
+    }
+    private var quantIndex: Binding<Int> {
+        Binding(get: { Quantization.ordered.firstIndex(of: store.project(projectID)?.paintQuant ?? .int8) ?? 1 },
+                set: { store.setPaintQuant(Quantization.ordered[$0], for: projectID) })
     }
     private var qualityIndex: Binding<Int> {
         Binding(get: { PaintQuality.ordered.firstIndex(of: store.project(projectID)?.paintQuality ?? .fast) ?? 0 },

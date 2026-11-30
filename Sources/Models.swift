@@ -3,7 +3,7 @@ import Foundation
 /// The shape checkpoint to generate with (DESIGN.md §2): Small = 2mini (0.6B,
 /// 30-step CFG), Large = 2.0-turbo (1.1B distilled, 8-step consistency).
 enum ShapeModel: String, CaseIterable, Identifiable {
-    case small, large
+    case small, large, v21
 
     var id: String { rawValue }
 
@@ -11,13 +11,15 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return "Small"
         case .large: return "Large"
+        case .v21: return "2.1"
         }
     }
 
     var detail: String {
         switch self {
         case .small: return "2mini · 0.6B · fastest"
-        case .large: return "2.0 turbo · 1.1B · best detail"
+        case .large: return "2.0 turbo · 1.1B · distilled"
+        case .v21: return "2.1 · 3.3B MoE · best detail"
         }
     }
 
@@ -25,13 +27,23 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return .shapeSmall
         case .large: return .shapeLarge
+        case .v21: return .shape21
+        }
+    }
+
+    init?(modelID: ModelID) {
+        switch modelID {
+        case .shapeSmall: self = .small
+        case .shapeLarge: self = .large
+        case .shape21: self = .v21
+        default: return nil
         }
     }
 
     /// Distilled (turbo) checkpoints run a consistency schedule in far fewer steps.
     var defaultSteps: Int {
         switch self {
-        case .small: return 30
+        case .small, .v21: return 30
         case .large: return 8
         }
     }
@@ -42,6 +54,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         switch legacyRaw {
         case "small", "mini", "miniTurbo": self = .small
         case "large", "standard", "standardTurbo": self = .large
+        case "v21": self = .v21
         default: self = .small
         }
     }
@@ -72,6 +85,14 @@ enum PaintModel: String, CaseIterable, Identifiable {
         switch self {
         case .small: return .paintSmall
         case .large: return .paintLarge
+        }
+    }
+
+    init?(modelID: ModelID) {
+        switch modelID {
+        case .paintSmall: self = .small
+        case .paintLarge: self = .large
+        default: return nil
         }
     }
 
@@ -137,7 +158,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
     func steps(for model: ShapeModel) -> Int {
         let index = Self.ordered.firstIndex(of: self) ?? 2
         switch model {
-        case .small: return [12, 20, 30, 40, 50][index]
+        case .small, .v21: return [12, 20, 30, 40, 50][index]
         case .large: return [4, 6, 8, 10, 12][index]
         }
     }
@@ -238,6 +259,8 @@ struct PaintSettings {
     let tex: Int
     let superres: Bool
     let faces: Int
+    /// Weight packing for the UNet and DINOv2. Normal mode defaults to 8-bit.
+    let quant: Quantization
     /// nil = a fresh random seed per run (the resolved value is recorded on the
     /// paint Generation). Passed through to the pipeline's seeded initial noise.
     let seed: UInt64?
@@ -275,6 +298,7 @@ struct Project: Identifiable, Codable, Hashable {
     var paintSuperresRaw: Bool?
     var paintFacesRaw: Int?
     var paintSeedRaw: UInt64?
+    var paintQuantRaw: String?
 
     init(id: UUID = UUID(), name: String, createdAt: Date = Date()) {
         self.id = id
@@ -388,15 +412,21 @@ struct Project: Identifiable, Codable, Hashable {
         set { paintSeedRaw = newValue }
     }
 
+    /// Paint weight packing. Unset projects use 8-bit so a 24 GB Mac can texture.
+    var paintQuant: Quantization {
+        get { paintQuantRaw.flatMap(Quantization.init(rawValue:)) ?? .int8 }
+        set { paintQuantRaw = newValue.rawValue }
+    }
+
     var resolvedPaintSettings: PaintSettings {
         if paintAdvanced {
             return PaintSettings(model: paintModel, res: paintRes, steps: paintSteps,
                                  tex: paintTex, superres: paintSuperres, faces: paintFaces,
-                                 seed: paintSeed)
+                                 quant: paintQuant, seed: paintSeed)
         }
         let q = paintQuality
         return PaintSettings(model: paintModel, res: q.res, steps: q.steps, tex: q.tex,
-                             superres: q.superres, faces: q.faces, seed: nil)
+                             superres: q.superres, faces: q.faces, quant: paintQuant, seed: nil)
     }
 }
 
@@ -428,6 +458,7 @@ struct Generation: Identifiable, Codable, Hashable {
     var paintFacesRaw: Int? = nil
     var paintSuperresRaw: Bool? = nil
     var paintSeedRaw: UInt64? = nil     // the seed this paint run actually used
+    var paintQuantRaw: String? = nil    // weight packing used for this paint run
 
     var kind: GenerationKind { GenerationKind(rawValue: kindRaw ?? "shape") ?? .shape }
     var isPainted: Bool { kind == .paint }

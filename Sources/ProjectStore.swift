@@ -306,6 +306,7 @@ final class ProjectStore {
             projects[i].paintRes = s.res; projects[i].paintSteps = s.steps
             projects[i].paintTex = s.tex; projects[i].paintSuperres = s.superres
             projects[i].paintFaces = s.faces
+            projects[i].paintQuant = s.quant
         }
         projects[i].paintAdvanced = on
         save()
@@ -325,6 +326,11 @@ final class ProjectStore {
     func setPaintTex(_ n: Int, for id: Project.ID) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
         projects[i].paintTex = n; save()
+    }
+    func setPaintQuant(_ quant: Quantization, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[i].paintQuant = quant
+        save()
     }
     func setPaintSuperres(_ on: Bool, for id: Project.ID) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
@@ -692,7 +698,7 @@ final class ProjectStore {
             paintModelRaw: s.model.rawValue,
             paintResRaw: s.res, paintStepsRaw: s.steps,
             paintTexRaw: s.tex, paintFacesRaw: s.faces, paintSuperresRaw: s.superres,
-            paintSeedRaw: staged.seed)
+            paintSeedRaw: staged.seed, paintQuantRaw: s.quant.rawValue)
         projects[i].generations.append(gen)
         projects[i].selectedGenerationID = gen.id
         try? FileManager.default.removeItem(at: staged.prepMesh)   // per-run scratch

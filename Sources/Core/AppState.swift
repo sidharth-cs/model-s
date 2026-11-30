@@ -214,6 +214,11 @@ struct AppState: Equatable {
     var paint: [UUID: PaintJob] = [:]
     var engine = EngineState()
 
+    /// Onboarding's single shape/paint slot, restored at boot. Nil when the
+    /// user installed both (or skipped). Unset projects prefer this slot.
+    var preferredShape: ModelID?
+    var preferredPaint: ModelID?
+
     /// Monotonic job-token source (shared by shape and paint).
     var nextToken: UInt64 = 0
 

@@ -41,6 +41,8 @@ targets:
     sources:
       - Sources
       - Resources/Assets.xcassets
+      - path: models/shape-21/config.yaml
+        buildPhase: resources
     dependencies:
       - package: Hy3DMLX
         product: Hy3DMLX
@@ -73,6 +75,10 @@ targets:
       - Sources/ProjectStore.swift
       - Sources/MeshViewer.swift
       - Sources/BackgroundRemover.swift
+      # Foundation-only helpers the logic checks call. The packages compile
+      # their own copies; the test bundle does not link those packages.
+      - Packages/HunyuanPaintMLX/Sources/HunyuanPaintMLX/PaintQuant.swift
+      - Packages/Hy3DMLX/Sources/Hy3DMLX/PlainDiTSchedule.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.ModelrTests

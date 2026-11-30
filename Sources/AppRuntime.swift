@@ -20,6 +20,8 @@ final class AppRuntime {
     /// Bumped when generation is requested without weights — the UI routes to
     /// Settings → Models (§4.9 weightsMissing: never a bare error).
     private(set) var modelManagerSignal = 0
+    /// Why Generate or Paint did not start. Set when the saved slot is missing.
+    private(set) var modelNotices: [Project.ID: String] = [:]
 
     /// What the most recent run per project was configured with (recorded at staging,
     /// kept after failure) — feeds the failure-details popover (§4.9 engineFailed).
@@ -46,6 +48,8 @@ final class AppRuntime {
 
     private static let onboardingKey = "onboardingComplete"
     private static let intentsKey = "installIntents"
+    private static let preferredShapeKey = "preferredShapeModel"
+    private static let preferredPaintKey = "preferredPaintModel"
 
     init(store: ProjectStore? = nil) {
         self.store = store ?? ProjectStore()
@@ -86,6 +90,10 @@ final class AppRuntime {
     private nonisolated static func scanBootReport(downloads: DownloadManager) -> BootReport {
         var report = BootReport()
         report.onboardingComplete = UserDefaults.standard.bool(forKey: onboardingKey)
+        report.preferredShape = UserDefaults.standard.string(forKey: preferredShapeKey)
+            .flatMap(ModelID.init(rawValue:))
+        report.preferredPaint = UserDefaults.standard.string(forKey: preferredPaintKey)
+            .flatMap(ModelID.init(rawValue:))
         let intents = Set((UserDefaults.standard.stringArray(forKey: intentsKey) ?? [])
             .compactMap(ModelID.init(rawValue:)))
         for model in ModelID.allCases {
@@ -118,13 +126,63 @@ final class AppRuntime {
     // MARK: - UI conveniences
 
     func requestGenerate(_ id: Project.ID) {
+        refreshModelDefaults(id)
         guard let project = store.project(id) else { return }
-        dispatch(.shapeGenerateRequested(project: id, model: project.resolvedSettings.model.modelID))
+        switch ModelChoice.shape(storedRaw: project.modelRaw,
+                                 installed: installedModelIDs(),
+                                 preferred: state.preferredShape) {
+        case .run(let model, _):
+            dispatch(.shapeGenerateRequested(project: id, model: model))
+        case .unavailable(_, let openManager):
+            if openManager { showModelManager() }
+        }
     }
 
     func requestPaint(_ id: Project.ID) {
+        refreshModelDefaults(id)
         guard let project = store.project(id) else { return }
-        dispatch(.paintRequested(project: id, model: project.resolvedPaintSettings.model.modelID))
+        switch ModelChoice.paint(storedRaw: project.paintModelRaw,
+                                 installed: installedModelIDs(),
+                                 preferred: state.preferredPaint) {
+        case .run(let model, _):
+            dispatch(.paintRequested(project: id, model: model))
+        case .unavailable(_, let openManager):
+            if openManager { showModelManager() }
+        }
+    }
+
+    /// Write an unset project's slot from what's installed, and record a notice
+    /// when a saved slot is missing. Called when a project opens and before Generate.
+    func refreshModelDefaults(_ id: Project.ID) {
+        guard let project = store.project(id) else { return }
+        let installed = installedModelIDs()
+        var notes: [String] = []
+        switch ModelChoice.shape(storedRaw: project.modelRaw,
+                                 installed: installed,
+                                 preferred: state.preferredShape) {
+        case .run(let model, true):
+            if let shape = ShapeModel(modelID: model) { store.setShapeModel(shape, for: id) }
+        case .run:
+            break
+        case .unavailable(let message, _):
+            notes.append(message)
+        }
+        let paintRaw = store.project(id)?.paintModelRaw
+        switch ModelChoice.paint(storedRaw: paintRaw,
+                                 installed: installed,
+                                 preferred: state.preferredPaint) {
+        case .run(let model, true):
+            if let paint = PaintModel(modelID: model) { store.setPaintModel(paint, for: id) }
+        case .run:
+            break
+        case .unavailable(let message, _):
+            notes.append(message)
+        }
+        modelNotices[id] = notes.isEmpty ? nil : notes.joined(separator: " ")
+    }
+
+    private func installedModelIDs() -> Set<ModelID> {
+        Set(ModelID.allCases.filter { state.installState($0).isInstalled })
     }
 
     func cancelShape(_ id: Project.ID) { dispatch(.shapeCancelRequested(project: id)) }
@@ -173,6 +231,18 @@ final class AppRuntime {
 
         case .persistInstallIntents(let intents):
             UserDefaults.standard.set(intents.map(\.rawValue).sorted(), forKey: Self.intentsKey)
+
+        case .persistModelPreference(let shape, let paint):
+            if let shape {
+                UserDefaults.standard.set(shape.rawValue, forKey: Self.preferredShapeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.preferredShapeKey)
+            }
+            if let paint {
+                UserDefaults.standard.set(paint.rawValue, forKey: Self.preferredPaintKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.preferredPaintKey)
+            }
 
         // model install
         case .startDownload(let model, let attempt):
@@ -412,7 +482,8 @@ final class AppRuntime {
                 output: staged.outMesh, texture: staged.outTexture, mrTexture: staged.outMR,
                 weightsRoot: weightsRoot,
                 res: staged.settings.res, steps: staged.settings.steps, tex: staged.settings.tex,
-                superres: staged.settings.superres, seed: staged.seed, viewsDir: viewsDir,
+                superres: staged.settings.superres, quantize: staged.settings.quant.flag,
+                seed: staged.seed, viewsDir: viewsDir,
                 onProgress: onProgress, onViews: onViews, onFinish: onFinish)
         } else {
             run = paintEngine.paint(
@@ -421,7 +492,8 @@ final class AppRuntime {
                 output: staged.outMesh, texture: staged.outTexture,
                 weightsRoot: weightsRoot,
                 res: staged.settings.res, steps: staged.settings.steps, tex: staged.settings.tex,
-                superres: staged.settings.superres, seed: staged.seed, viewsDir: viewsDir,
+                superres: staged.settings.superres, quantize: staged.settings.quant.flag,
+                seed: staged.seed, viewsDir: viewsDir,
                 onProgress: onProgress, onViews: onViews, onFinish: onFinish)
         }
         engineRuns[key] = run

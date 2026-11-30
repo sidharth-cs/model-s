@@ -48,10 +48,15 @@ enum AppReducer {
                   !selection.isEmpty else { break }
             state.onboarding.selection = selection
             state.onboarding.step = .downloading
+            let shapePref = ModelChoice.singleSlot(in: selection, kind: .shape)
+            let paintPref = ModelChoice.singleSlot(in: selection, kind: .paint)
+            state.preferredShape = shapePref
+            state.preferredPaint = paintPref
             for model in orderedModels(selection) {
                 effects += enqueueInstall(&state, model)
             }
             effects += checkOnboardingComplete(&state)   // everything already installed
+            effects.append(.persistModelPreference(shape: shapePref, paint: paintPref))
 
         case .onboardingSkipped:
             guard state.phase == .onboarding, state.onboarding.step != .done else { break }
@@ -425,6 +430,8 @@ enum AppReducer {
                 state.models[model] = .notInstalled
             }
         }
+        state.preferredShape = report.preferredShape
+        state.preferredPaint = report.preferredPaint
         if report.onboardingComplete || !report.installed.isEmpty {
             state.phase = .ready
         } else {

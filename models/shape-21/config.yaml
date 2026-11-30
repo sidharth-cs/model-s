@@ -1,0 +1,18 @@
+# Hunyuan3D-2.1 shape. The weight file is imported; this config is the contract
+# ShapeGenerator reads. depth_single_blocks is absent on purpose: its presence
+# selects the 2.0 FLUX DiT, and num_moe_layers selects HunYuanDiTPlain.
+architecture: plain
+depth: 21
+hidden_size: 2048
+num_heads: 16
+in_channels: 64
+context_dim: 1024
+num_moe_layers: 6
+num_experts: 8
+moe_top_k: 2
+num_latents: 4096
+scale_factor: 1.0039506158752403
+guidance_embed: false
+dino_layers: 24
+dino_heads: 16
+dino_hidden: 1024

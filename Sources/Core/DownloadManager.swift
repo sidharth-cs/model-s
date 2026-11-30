@@ -68,7 +68,9 @@ final class DownloadManager: @unchecked Sendable {
         let cat = config.catalog(model)
         var total: Int64 = 0
         for file in cat.files {
-            if let s = Self.fileSize(finalURL(model, file)), s == file.bytes { total += s }
+            if file.matches(size: Self.fileSize(finalURL(model, file))) {
+                total += Self.fileSize(finalURL(model, file)) ?? 0
+            }
             else if let p = Self.fileSize(partialURL(model, file)) { total += p }
         }
         return total
@@ -82,7 +84,7 @@ final class DownloadManager: @unchecked Sendable {
     /// True when every catalog file is present with the exact byte size (§4.3:
     /// installed-state is re-derived from disk by size check only).
     func isInstalledOnDisk(_ model: ModelID) -> Bool {
-        config.catalog(model).files.allSatisfy { Self.fileSize(finalURL(model, $0)) == $0.bytes }
+        config.catalog(model).files.allSatisfy { $0.matches(size: Self.fileSize(finalURL(model, $0))) }
     }
 
     func bytesOnDisk(for model: ModelID) -> Int64 {
@@ -138,8 +140,8 @@ final class DownloadManager: @unchecked Sendable {
             var completedBytes: Int64 = 0
             for (index, file) in cat.files.enumerated() {
                 let final = finalURL(model, file)
-                if Self.fileSize(final) == file.bytes {
-                    completedBytes += file.bytes           // already present — skip
+                if file.matches(size: Self.fileSize(final)) {
+                    completedBytes += Self.fileSize(final) ?? file.bytes   // already present — skip
                     continue
                 }
                 try FileManager.default.createDirectory(
@@ -171,6 +173,26 @@ final class DownloadManager: @unchecked Sendable {
         let partial = partialURL(model, file)
         let final = finalURL(model, file)
         let fm = FileManager.default
+
+        if file.acceptsAnyPayload {
+            guard let size = Self.fileSize(final), size > 0 else {
+                throw Failure.message("Import \(file.path). Hunyuan3D 2.1 weights are not hosted.")
+            }
+            completedBytes += size
+            return
+        }
+        if let bundled = Self.bundledShape21Config(), model == .shape21, file.path == "config.yaml" {
+            let data = try Data(contentsOf: bundled)
+            guard Int64(data.count) == file.bytes, try Self.sha256(of: bundled) == file.sha256 else {
+                throw Failure.message("The bundled Hunyuan3D 2.1 config does not match the catalog.")
+            }
+            try? fm.removeItem(at: final)
+            try fm.createDirectory(at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: final, options: .atomic)
+            completedBytes += file.bytes
+            lock.lock(); sessionVerified.insert("\(model.rawValue)/\(file.path)"); lock.unlock()
+            return
+        }
 
         // Seed the streaming hash with whatever partial bytes survive from a
         // previous attempt (pause / app quit / network drop).
@@ -272,10 +294,13 @@ final class DownloadManager: @unchecked Sendable {
             var error: String?
             for file in cat.files {
                 let final = finalURL(model, file)
-                guard Self.fileSize(final) == file.bytes else {
-                    error = "\(file.path) is missing or truncated."
+                guard file.matches(size: Self.fileSize(final)) else {
+                    error = file.acceptsAnyPayload
+                        ? "Import \(file.path). Hunyuan3D 2.1 weights are not hosted."
+                        : "\(file.path) is missing or truncated."
                     break
                 }
+                if file.acceptsAnyPayload { continue }
                 let key = "\(model.rawValue)/\(file.path)"
                 let alreadyVerified: Bool = { lock.lock(); defer { lock.unlock() }
                                               return sessionVerified.contains(key) }()
@@ -294,6 +319,11 @@ final class DownloadManager: @unchecked Sendable {
             emit(.verifyFinished(model, attempt: attempt, error: error))
         }
         lock.lock(); currentTask = task; lock.unlock()
+    }
+
+    /// The 2.1 shape config ships in the app bundle so install does not fetch it.
+    static func bundledShape21Config() -> URL? {
+        Bundle.main.url(forResource: "config", withExtension: "yaml")
     }
 
     static func sha256(of url: URL) throws -> String {
@@ -319,9 +349,11 @@ final class DownloadManager: @unchecked Sendable {
 
             for file in cat.files {                        // size validation first
                 let src = folder.appendingPathComponent(file.path)
-                guard Self.fileSize(src) == file.bytes else {
+                guard file.matches(size: Self.fileSize(src)) else {
                     emit(.importWeightsFinished(
-                        model, error: "\(file.path) is missing or has the wrong size."))
+                        model, error: file.acceptsAnyPayload
+                            ? "\(file.path) is missing."
+                            : "\(file.path) is missing or has the wrong size."))
                     return
                 }
             }
@@ -333,6 +365,7 @@ final class DownloadManager: @unchecked Sendable {
                                            withIntermediateDirectories: true)
                     try? fm.removeItem(at: dst)
                     try fm.copyItem(at: src, to: dst)
+                    if file.acceptsAnyPayload { continue }
                     guard try Self.sha256(of: dst) == file.sha256 else {
                         try? fm.removeItem(at: dst)
                         emit(.importWeightsFinished(

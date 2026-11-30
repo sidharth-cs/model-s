@@ -22,7 +22,7 @@ final class PaintEngine {
     /// (the caller cleans them up). `seed` is the resolved concrete seed for this run.
     @discardableResult
     func paint(meshURL: URL, imageURL: URL, output: URL, texture: URL, weightsRoot: URL,
-               res: Int, steps: Int, tex: Int, superres: Bool, seed: UInt64, viewsDir: URL,
+               res: Int, steps: Int, tex: Int, superres: Bool, quantize: Int, seed: UInt64, viewsDir: URL,
                onProgress: @escaping (String, Double?) -> Void,
                onViews: @escaping (URL) -> Void,
                onFinish: @escaping (GenerationOutcome) -> Void) -> Run {
@@ -34,7 +34,8 @@ final class PaintEngine {
                 onFinish(.failure("Couldn't read the shape mesh.")); return
             }
             let pipe = self.residentPipe(weightsRoot: weightsRoot, res: res, steps: steps,
-                                         tex: tex, superres: superres, onProgress: onProgress)
+                                          tex: tex, superres: superres, quantize: quantize,
+                                          onProgress: onProgress)
             if run.cancelled { onFinish(.failure("Cancelled")); return }
 
             var viewIdx = 0
@@ -82,7 +83,8 @@ final class PaintEngine {
     /// same reducer stages ("Baking textures" still matches the "Baking" prefix).
     @discardableResult
     func paintPBR(meshURL: URL, imageURL: URL, output: URL, texture: URL, mrTexture: URL,
-                  weightsRoot: URL, res: Int, steps: Int, tex: Int, superres: Bool, seed: UInt64,
+                  weightsRoot: URL, res: Int, steps: Int, tex: Int, superres: Bool, quantize: Int,
+                  seed: UInt64,
                   viewsDir: URL,
                   onProgress: @escaping (String, Double?) -> Void,
                   onViews: @escaping (URL) -> Void,
@@ -95,7 +97,8 @@ final class PaintEngine {
                 onFinish(.failure("Couldn't read the shape mesh.")); return
             }
             let pipe = self.residentPipe(weightsRoot: weightsRoot, res: res, steps: steps,
-                                         tex: tex, superres: superres, onProgress: onProgress)
+                                          tex: tex, superres: superres, quantize: quantize,
+                                          onProgress: onProgress)
             if run.cancelled { onFinish(.failure("Cancelled")); return }
 
             var viewIdx = 0
@@ -142,8 +145,8 @@ final class PaintEngine {
     /// the Color and PBR checkpoints (different roots) — doesn't needlessly reload GBs.
     /// Must be called on `queue`.
     private func residentPipe(weightsRoot: URL, res: Int, steps: Int, tex: Int, superres: Bool,
-                              onProgress: (String, Double?) -> Void) -> PaintPipeline {
-        let key = "\(weightsRoot.path)#\(superres)"
+                              quantize: Int, onProgress: (String, Double?) -> Void) -> PaintPipeline {
+        let key = "\(weightsRoot.path)#\(superres)#\(quantize)"
         let pipe: PaintPipeline
         if cachedKey == key, let p = cachedPipe {
             pipe = p
@@ -153,7 +156,7 @@ final class PaintEngine {
             cachedPipe = nil
             MLX.GPU.clearCache()
             pipe = PaintPipeline(weightsRoot: weightsRoot.path, res: res, steps: steps,
-                                 tex: tex, superRes: superres)
+                                  tex: tex, superRes: superres, quantBits: quantize)
             cachedKey = key
             cachedPipe = pipe
         }

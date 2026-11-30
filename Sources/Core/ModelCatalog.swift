@@ -4,6 +4,7 @@ import Foundation
 enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case shapeSmall = "shape-small"
     case shapeLarge = "shape-large"
+    case shape21 = "shape-21"
     case paintSmall = "paint-small"
     case paintLarge = "paint-large"
 
@@ -14,7 +15,7 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
 
     var kind: EngineKind {
         switch self {
-        case .shapeSmall, .shapeLarge: return .shape
+        case .shapeSmall, .shapeLarge, .shape21: return .shape
         case .paintSmall, .paintLarge: return .paint
         }
     }
@@ -26,6 +27,14 @@ struct CatalogFile: Hashable, Sendable {
     let path: String
     let bytes: Int64
     let sha256: String
+
+    /// An imported weight: any non-empty file of this name. It is not downloaded.
+    var acceptsAnyPayload: Bool { sha256 == "import" }
+
+    func matches(size: Int64?) -> Bool {
+        guard let size, size > 0 else { return false }
+        return acceptsAnyPayload || size == bytes
+    }
 }
 
 struct CatalogModel: Sendable {
@@ -62,7 +71,7 @@ enum ModelCatalog {
         CatalogModel(
             id: .shapeSmall,
             displayName: "Shape · Small",
-            detail: "Hunyuan3D 2mini · 0.6B · ~5 s per shape",
+            detail: "Hunyuan3D 2mini · 0.6B · ~52 s per shape",
             repo: "zimengxiong/hunyuan3d-mlx-shape-small",
             revision: "b7536809d38ad13fe6a9b7769a41fd5d42e520df",
             files: [
@@ -74,7 +83,7 @@ enum ModelCatalog {
         CatalogModel(
             id: .shapeLarge,
             displayName: "Shape · Large",
-            detail: "Hunyuan3D 2.0 turbo · 1.1B distilled · ~17 s per shape",
+            detail: "Hunyuan3D 2.0 turbo · 1.1B distilled · ~57 s per shape",
             repo: "zimengxiong/hunyuan3d-mlx-shape-large",
             revision: "5ad04593521ff80875ac007ef8185209368f18bc",
             files: [
@@ -82,6 +91,19 @@ enum ModelCatalog {
                             sha256: "4712421fe32d57c678be3be2b608acdb8871985f0b81646a883d136abc63feb7"),
                 CatalogFile(path: "model.fp16.safetensors", bytes: 4_930_777_530,
                             sha256: "5ee5a81e4df08a1c65b79910bf5b145a90376e526794f4607a4d5d068d62f269"),
+            ]),
+        CatalogModel(
+            id: .shape21,
+            displayName: "Shape · 2.1",
+            detail: "Hunyuan3D 2.1 · 3.3B MoE · import the converted weights",
+            repo: "zimengxiong/hunyuan3d-mlx-shape-21",
+            revision: nil,
+            files: [
+                CatalogFile(path: "config.yaml", bytes: 495,
+                            sha256: "f373de10b2bc780d5b90a9d2c9a193f802dc802140314d19d6a00b270ae81b33"),
+                // No hosted single-file 2.1 bundle. Import supplies this file;
+                // sha256 "import" accepts any non-empty checkpoint of this name.
+                CatalogFile(path: "model.fp16.safetensors", bytes: 0, sha256: "import"),
             ]),
         CatalogModel(
             id: .paintSmall,
@@ -140,7 +162,8 @@ enum ModelCatalog {
     /// Best quality: large pair (~13.6 GB).
     static let bestQuality: Set<ModelID> = [.shapeLarge, .paintLarge]
     /// Everything (~21.3 GB).
-    static let everything: Set<ModelID> = Set(ModelID.allCases)
+    /// The four hosted checkpoints. Shape 2.1 is import-only and stays out of this set.
+    static let everything: Set<ModelID> = [.shapeSmall, .shapeLarge, .paintSmall, .paintLarge]
 
     static func totalBytes(of models: Set<ModelID>) -> Int64 {
         models.reduce(0) { $0 + model($1).totalBytes }

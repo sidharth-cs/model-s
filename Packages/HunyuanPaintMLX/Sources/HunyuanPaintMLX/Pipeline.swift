@@ -2,6 +2,12 @@ import Foundation
 import MLX
 import MLXRandom
 
+/// Lets `compile` see a Sendable value while the UNet weights stay off its capture list.
+final class PaintStep: @unchecked Sendable {
+    let call: (MLXArray, MLXArray) -> MLXArray
+    init(_ call: @escaping (MLXArray, MLXArray) -> MLXArray) { self.call = call }
+}
+
 /// Weight loading from the original torch safetensors (NCHW conv → NHWC transpose + substring renames).
 public enum Weights {
     public static func loadTorch(_ path: String, renames: [(String, String)] = []) throws -> [String: MLXArray] {
@@ -14,13 +20,47 @@ public enum Weights {
         }
         return out
     }
-    public static func splitPBR(_ all: [String: MLXArray]) -> (W, W) {
+    /// Pack eligible 2-D linears. Norms, embeddings, and convolutions are left alone.
+    public static func quantizeLinears(_ d: [String: MLXArray], bits: Int,
+                                       group: Int = PaintQuant.groupSize) -> [String: MLXArray] {
+        var out = d
+        for (k, v) in d where v.ndim == 2 && PaintQuant.shouldQuantizeLinear(
+            key: k, rank: v.ndim, inputDimension: v.dim(1), group: group) {
+            let (wq, scales, biases) = quantized(v, groupSize: group, bits: bits)
+            out[k] = wq
+            out["\(k).scales"] = scales
+            if let biases { out["\(k).biases"] = biases }
+        }
+        return out
+    }
+
+    /// Load a torch safetensors bundle. At 4 or 8 bits, reuse a packed sibling
+    /// written by an earlier run; otherwise quantize linears and write that sibling.
+    public static func loadForPaint(_ path: String, bits: Int,
+                                    renames: [(String, String)] = []) throws -> [String: MLXArray] {
+        if bits == 4 || bits == 8 {
+            let qpath = PaintQuant.quantizedSibling(fp16Path: path, bits: bits)
+            if FileManager.default.fileExists(atPath: qpath) {
+                return try loadArrays(url: URL(fileURLWithPath: qpath))
+            }
+        }
+        var out = try loadTorch(path, renames: renames)
+        guard bits == 4 || bits == 8 else { return out }
+        out = quantizeLinears(out, bits: bits)
+        eval(Array(out.values))
+        MLX.Memory.clearCache()
+        let qURL = URL(fileURLWithPath: PaintQuant.quantizedSibling(fp16Path: path, bits: bits))
+        try? save(arrays: out, url: qURL)
+        return out
+    }
+
+    public static func splitPBR(_ all: [String: MLXArray], quantBits: Int = 0) -> (W, W) {
         var main = [String: MLXArray](), dual = [String: MLXArray]()
         for (k, v) in all {
             if k.hasPrefix("unet_dual.") { dual[String(k.dropFirst(10))] = v }
             else if k.hasPrefix("unet.") { main[String(k.dropFirst(5))] = v }
         }
-        return (W(main), W(dual))
+        return (W(main, quantBits: quantBits), W(dual, quantBits: quantBits))
     }
 }
 
@@ -54,6 +94,8 @@ public final class PaintPipeline {
     // both paths; it is now a per-method parameter with the correct default per model.
     let sf: Float = 0.18215
     let superRes: Bool
+    /// 0 keeps fp weights. 4 or 8 packs UNet and DINOv2 linears (VAE stays fp).
+    let quantBits: Int
     let elevs: [Float] = [0, 0, 0, 0, 90, -90]
     let azims: [Float] = [0, 90, 180, 270, 0, 180]
     let vw: [Float] = [1, 0.1, 0.5, 0.1, 0.05, 0.05]
@@ -63,16 +105,23 @@ public final class PaintPipeline {
     // Resident PBR (2.1) models, loaded once on first paintPBR.
     private var pbr: (vae: PaintVAE, wrap: PBRWrapper, dino: Dinov2, sr: RealESRGAN?)?
 
-    public init(weightsRoot: String, res: Int = 512, steps: Int = 15, tex: Int = 4096, superRes: Bool = true) {
-        self.weightsRoot = weightsRoot; self.res = res; self.steps = steps; self.tex = tex; self.superRes = superRes
+    public init(weightsRoot: String, res: Int = 512, steps: Int = 15, tex: Int = 4096,
+                superRes: Bool = true, quantBits: Int = 0) {
+        self.weightsRoot = weightsRoot; self.res = res; self.steps = steps; self.tex = tex
+        self.superRes = superRes
+        self.quantBits = (quantBits == 4 || quantBits == 8) ? quantBits : 0
+        // Same cap as shape: keep the Metal buffer cache from holding every denoise step.
+        MLX.Memory.cacheLimit = 256 * 1024 * 1024
     }
 
     private func loadRGB() throws -> (vae: PaintVAE, wrap: Paint20Wrapper, sr: RealESRGAN?, gen: MLXArray) {
         if let r = rgb { return r }
         let vae = PaintVAE(W(try Weights.loadTorch("\(weightsRoot)/hunyuan3d-paint-v2-0/vae/diffusion_pytorch_model.safetensors",
                                                renames: [(".to_out.0.", ".to_out.")])))
-        let (mainW, dualW) = Weights.splitPBR(try Weights.loadTorch("\(weightsRoot)/hunyuan3d-paint-v2-0/unet/diffusion_pytorch_model.safetensors",
-                                                                renames: [("transformer_blocks.0.transformer.", "transformer_blocks.0.")]))
+        let (mainW, dualW) = Weights.splitPBR(try Weights.loadForPaint("\(weightsRoot)/hunyuan3d-paint-v2-0/unet/diffusion_pytorch_model.safetensors",
+                                                                bits: quantBits,
+                                                                renames: [("transformer_blocks.0.transformer.", "transformer_blocks.0.")]),
+                                              quantBits: quantBits)
         let wrap = Paint20Wrapper(main: mainW, dual: dualW)
         // Super-res weights are a converted (non-HF) file; if absent, paint still works
         // without the x4 upscale rather than crashing.
@@ -90,9 +139,12 @@ public final class PaintPipeline {
         if let r = pbr { return r }
         let vae = PaintVAE(W(try Weights.loadTorch("\(weightsRoot)/hunyuan3d-paint-v2-0/vae/diffusion_pytorch_model.safetensors",
                                                renames: [(".to_out.0.", ".to_out.")])))
-        let (mainW, dualW) = Weights.splitPBR(try Weights.loadTorch("\(weightsRoot)/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.safetensors"))
+        let (mainW, dualW) = Weights.splitPBR(try Weights.loadForPaint("\(weightsRoot)/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.safetensors",
+                                                                bits: quantBits),
+                                              quantBits: quantBits)
         let wrap = PBRWrapper(main: mainW, dual: dualW, nPbr: 2)
-        let dino = Dinov2(W(try Weights.loadTorch("\(weightsRoot)/dinov2-giant/model.safetensors")))
+        let dino = Dinov2(W(try Weights.loadForPaint("\(weightsRoot)/dinov2-giant/model.safetensors",
+                                                     bits: quantBits), quantBits: quantBits))
         // Same graceful degrade as loadRGB: absent super-res weights skip the x4 upscale.
         var sr: RealESRGAN? = nil
         if superRes,
@@ -159,11 +211,25 @@ public final class PaintPipeline {
         let ced = wrap.prepare(refLat: refLat)
         let neg = zeros(gen.shape)
         let camGen = (0..<N).map { Int32($0) }
+        let condStep = PaintStep { sample, tArr in
+            wrap.predict(sample, tArr, text: gen, normalLat: normalLat, positionLat: positionLat,
+                         camGen: camGen, ced: ced, mvaScale: 1, refScale: 1)
+        }
+        let uncondStep = PaintStep { sample, tArr in
+            wrap.predict(sample, tArr, text: neg, normalLat: normalLat, positionLat: positionLat,
+                         camGen: camGen, ced: nil, mvaScale: 1, refScale: 0)
+        }
+        let predictCond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
+            condStep.call(sample, tArr)
+        }
+        let predictUncond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
+            uncondStep.call(sample, tArr)
+        }
         for (i, t) in ts.enumerated() {
             if isCancelled() { return nil }
             let tArr = MLXArray(Array(repeating: Float(t), count: N))
-            let vc = wrap.predict(latents, tArr, text: gen, normalLat: normalLat, positionLat: positionLat, camGen: camGen, ced: ced, mvaScale: 1, refScale: 1)
-            let vu = wrap.predict(latents, tArr, text: neg, normalLat: normalLat, positionLat: positionLat, camGen: camGen, ced: nil, mvaScale: 1, refScale: 0)
+            let vc = predictCond(latents, tArr)
+            let vu = predictUncond(latents, tArr)
             latents = sched.step(vu + guidance * (vc - vu), t, latents); eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {
@@ -238,11 +304,25 @@ public final class PaintPipeline {
         let (ced, dinoTok, rope) = wrap.prepare(refLat: refLat, dinoHidden: dinoHS, posmap: posmap, H: h, nGen: N)
         let dinoZero = zeros(dinoTok.shape)
         let nb = 1 * 2 * N
+        let condStep = PaintStep { sample, tArr in
+            wrap.predict(sample, tArr, normalLat: normalLat, positionLat: positionLat,
+                         ced: ced, dino: dinoTok, rope: rope, mvaScale: 1, refScale: 1)
+        }
+        let uncondStep = PaintStep { sample, tArr in
+            wrap.predict(sample, tArr, normalLat: normalLat, positionLat: positionLat,
+                         ced: nil, dino: dinoZero, rope: rope, mvaScale: 1, refScale: 0)
+        }
+        let predictCond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
+            condStep.call(sample, tArr)
+        }
+        let predictUncond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
+            uncondStep.call(sample, tArr)
+        }
         for (i, t) in ts.enumerated() {
             if isCancelled() { return nil }
             let tArr = MLXArray(Array(repeating: Float(t), count: nb))
-            let vc = wrap.predict(latents, tArr, normalLat: normalLat, positionLat: positionLat, ced: ced, dino: dinoTok, rope: rope, mvaScale: 1, refScale: 1)
-            let vu = wrap.predict(latents, tArr, normalLat: normalLat, positionLat: positionLat, ced: nil, dino: dinoZero, rope: rope, mvaScale: 1, refScale: 0)
+            let vc = predictCond(latents, tArr)
+            let vu = predictUncond(latents, tArr)
             latents = sched.step(vu + guidance * (vc - vu), t, latents); eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {

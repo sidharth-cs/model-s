@@ -1,12 +1,32 @@
 import Foundation
 import MLX
 
+/// Lets `compile` see a Sendable value. The denoiser weights are not Sendable;
+/// the box keeps them off the compiled closure's capture list.
+final class DenoiseStep: @unchecked Sendable {
+    let call: (MLXArray, MLXArray, MLXArray) -> MLXArray
+    init(_ call: @escaping (MLXArray, MLXArray, MLXArray) -> MLXArray) { self.call = call }
+}
+
 /// Shape pipeline in MLX Swift: CFG flow-match denoise (DiT) -> VAE decode -> SDF grid (dense or
 /// octree). All tensor math is MLX; only the per-level octree index bookkeeping is host-side.
 public struct Pipeline {
-    let dit: DiT
+    let guidanceEmbed: Bool
+    /// One denoiser forward. The fourth argument is the guidance token for distilled models.
+    let forward: (MLXArray, MLXArray, MLXArray, MLXArray?) -> MLXArray
     let vae: VAE
-    public init(dit: DiT, vae: VAE) { self.dit = dit; self.vae = vae }
+
+    public init(dit: DiT, vae: VAE) {
+        self.guidanceEmbed = dit.guidanceEmbed
+        self.forward = { dit($0, $1, $2, guidance: $3) }
+        self.vae = vae
+    }
+
+    public init(plain: DiTPlain, vae: VAE) {
+        self.guidanceEmbed = plain.guidanceEmbed
+        self.forward = { plain($0, $1, $2, guidance: $3) }
+        self.vae = vae
+    }
 
     /// Flow-match Euler loop. Two modes:
     ///  - CFG (guidanceEmbed=false): `cond` is [2,Lc,Cc] (cond, uncond); one forward over a
@@ -20,20 +40,30 @@ public struct Pipeline {
         let S = sigmas.dim(0)
         let sig = sigmas.asArray(Float.self)               // pull the fixed schedule once (not per step)
         var lat = noise
-        let gvec = guidanceEmbed ? MLXArray([guidance]) : nil
+        // The step is the same graph every iteration. compile() fuses it into one
+        // Metal dispatch instead of replaying the eager op list. MLX 0.31.1 already
+        // ships the Metal SDPA kernels; this is the wall-time lever, not a newer tree.
+        let step = forward
+        let guided = guidance
+        // Box the step so the @Sendable compile closure does not capture the denoiser.
+        let boxed = DenoiseStep { lat, sigma, cond in
+            if guidanceEmbed {
+                return step(lat, sigma, cond, MLXArray([guided]))
+            }
+            let vv = step(concatenated([lat, lat], axis: 0),
+                          concatenated([sigma, sigma], axis: 0), cond, nil)
+            let vp = split(vv, parts: 2, axis: 0)
+            return vp[1] + guided * (vp[0] - vp[1])
+        }
+        let velocity = compile { (lat: MLXArray, sigma: MLXArray, cond: MLXArray) -> MLXArray in
+            boxed.call(lat, sigma, cond)
+        }
         for i in 0 ..< S {
             if isCancelled() { break }                     // cooperative per-step cancellation
             let dt = (i + 1 < S ? sig[i + 1] : 1.0) - sig[i]
             if dt == 0 { continue }
             let si = sig[i]
-            let v: MLXArray
-            if guidanceEmbed {
-                v = dit(lat, MLXArray([si]), cond, guidance: gvec)   // single forward, guidance token
-            } else {
-                let vv = dit(concatenated([lat, lat], axis: 0), MLXArray([si, si]), cond)
-                let vp = split(vv, parts: 2, axis: 0)                // v_cond, v_uncond
-                v = vp[1] + guidance * (vp[0] - vp[1])
-            }
+            let v = velocity(lat, MLXArray([si]), cond)
             lat = lat + dt * v
             eval(lat)
             progress?(i + 1, S, lat)

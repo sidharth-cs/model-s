@@ -13,11 +13,19 @@ public struct DINOv2 {
     let patch: Int
     let bits: Int
     let groupSize: Int
+    /// Giant uses SwiGLU (`mlp.weights_in`). Large (2.1) uses a GELU MLP (`mlp.fc1`).
+    let usesSwiGLU: Bool
+    public let hidden: Int
+    public let tokens: Int
 
     public init(weights: [String: MLXArray], heads: Int = 24, layers: Int = 40, patch: Int = 14,
                 bits: Int = 4, groupSize: Int = 64) {
         self.w = weights; self.heads = heads; self.layers = layers; self.patch = patch
         self.bits = bits; self.groupSize = groupSize
+        self.usesSwiGLU = weights["encoder.layer.0.mlp.weights_in.weight"] != nil
+        let pos = weights["embeddings.position_embeddings"]!
+        self.hidden = pos.dim(-1)
+        self.tokens = pos.dim(-2)
         // safetensors stores NCHW [out,in,kh,kw]; MLX conv2d wants [out,kh,kw,in]
         self.patchW = weights["embeddings.patch_embeddings.projection.weight"]!.transposed(0, 2, 3, 1)
     }
@@ -50,6 +58,15 @@ public struct DINOv2 {
         return lin(Layers.silu(hpair[0]) * hpair[1], "\(p).weights_out")
     }
 
+    private func geluMLP(_ x: MLXArray, _ p: String) -> MLXArray {
+        lin(Layers.geluErf(lin(x, "\(p).fc1")), "\(p).fc2")
+    }
+
+    private func residual(_ x: MLXArray, _ delta: MLXArray, _ scaleKey: String) -> MLXArray {
+        if let scale = w[scaleKey] { return x + scale * delta }
+        return x + delta
+    }
+
     /// pixels NHWC [B,518,518,3] -> last_hidden_state [B,1370,1536]
     public func callAsFunction(_ pixels: MLXArray) -> MLXArray {
         let B = pixels.dim(0)
@@ -61,13 +78,15 @@ public struct DINOv2 {
         var x = concatenated([cls, p], axis: 1) + g("embeddings.position_embeddings")
         for i in 0 ..< layers {
             let lp = "encoder.layer.\(i)"
-            x = x + g("\(lp).layer_scale1.lambda1") * attn(ln(x, "\(lp).norm1"), "\(lp).attention")
-            x = x + g("\(lp).layer_scale2.lambda1") * swiglu(ln(x, "\(lp).norm2"), "\(lp).mlp")
+            x = residual(x, attn(ln(x, "\(lp).norm1"), "\(lp).attention"), "\(lp).layer_scale1.lambda1")
+            let ff = usesSwiGLU ? swiglu(ln(x, "\(lp).norm2"), "\(lp).mlp")
+                                : geluMLP(ln(x, "\(lp).norm2"), "\(lp).mlp")
+            x = residual(x, ff, "\(lp).layer_scale2.lambda1")
         }
         return ln(x, "layernorm")
     }
 
-    public func unconditional(_ batch: Int, tokens: Int = 1370, hidden: Int = 1536) -> MLXArray {
-        MLXArray.zeros([batch, tokens, hidden])
+    public func unconditional(_ batch: Int, tokens: Int? = nil, hidden: Int? = nil) -> MLXArray {
+        MLXArray.zeros([batch, tokens ?? self.tokens, hidden ?? self.hidden])
     }
 }

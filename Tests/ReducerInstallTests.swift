@@ -186,12 +186,14 @@ final class ReducerInstallTests: XCTestCase {
         XCTAssertEqual(s.installState(.shapeSmall), .notInstalled)
         XCTAssertEqual(effects, [.removeModelFiles(.shapeSmall)])
 
-        // No remove edge from paused (exact table).
+        // A paused download is removed too: the folder (and its partial) goes away,
+        // and the install intent is cleared.
         var s2 = readyState()
         reduce(&s2, .installRequested(.paintSmall))
         reduce(&s2, .installPauseRequested(.paintSmall))
-        XCTAssertEqual(reduce(&s2, .installRemoveRequested(.paintSmall)), [])
-        if case .paused = s2.installState(.paintSmall) {} else { XCTFail("expected paused") }
+        XCTAssertEqual(reduce(&s2, .installRemoveRequested(.paintSmall)),
+                       [.removeModelFiles(.paintSmall), .persistInstallIntents([])])
+        XCTAssertEqual(s2.installState(.paintSmall), .notInstalled)
     }
 
     // MARK: import (offline install)

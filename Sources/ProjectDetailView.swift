@@ -68,6 +68,9 @@ struct ProjectDetailView: View {
         .toolbar {
             if isEditingMask { editToolbar } else { normalToolbar }
         }
+        .onAppear { runtime.refreshModelDefaults(project.id) }
+        .onChange(of: project.modelRaw) { _, _ in runtime.refreshModelDefaults(project.id) }
+        .onChange(of: project.paintModelRaw) { _, _ in runtime.refreshModelDefaults(project.id) }
     }
 
     /// Show the paint strip while painting, on a paint error, or when viewing a paint
@@ -293,6 +296,7 @@ struct ProjectDetailView: View {
     private var anyShapeModelInstalled: Bool {
         runtime.state.installState(.shapeSmall).isInstalled
             || runtime.state.installState(.shapeLarge).isInstalled
+            || runtime.state.installState(.shape21).isInstalled
     }
     private var anyPaintModelInstalled: Bool {
         runtime.state.installState(.paintSmall).isInstalled
@@ -339,7 +343,7 @@ struct ProjectDetailView: View {
     /// Paint config summary for the toolbar (model + chosen texture quality).
     private var paintLabel: String {
         let quality = project.paintAdvanced ? "Custom" : project.paintQuality.label
-        return "\(project.paintModel.label) · \(quality)"
+        return "\(project.paintModel.label) · \(quality) · \(project.paintQuant.label)"
     }
 
     private var paintPink: Color { Color(red: 0.90, green: 0.25, blue: 0.85) }
@@ -545,7 +549,9 @@ struct ProjectDetailView: View {
         case .idle:
             // Not generating, but the (large) mesh may still be loading into the view —
             // right after a run finishes, or when switching to another project.
-            if objectLoading {
+            if let note = runtime.modelNotices[project.id] {
+                noticePill(note)
+            } else if objectLoading {
                 statusPill("Loading object…", detail: nil, fraction: nil)
             }
         case .failed(let stage, let message):
@@ -561,6 +567,22 @@ struct ProjectDetailView: View {
             statusPill(AppReducer.shapeStageLabel(shapeJob), detail: nil,
                        fraction: runtime.state.shape[project.id]?.fraction)
         }
+    }
+
+    private func noticePill(_ text: String) -> some View {
+        VStack {
+            Spacer()
+            Text(text)
+                .font(.caption)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .frame(maxWidth: 360)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.bottom, 22)
+        }
+        .allowsHitTesting(false)
     }
 
     private func statusPill(_ label: String, detail: String?, fraction: Double?) -> some View {

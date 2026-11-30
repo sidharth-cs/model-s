@@ -5,10 +5,12 @@ import MLX
 /// High-level, app-facing entry point: load a 2mini checkpoint once, then turn a photo into a mesh
 /// entirely on-device (MLX) — no Python, no fixtures, no network. Suitable for the iOS sandbox.
 public final class ShapeGenerator {
-    public let dit: DiT
+    public let dit: DiT?
+    public let plain: DiTPlain?
     public let vae: VAE
     public let dino: DINOv2
     public let numLatents: Int
+    var guidanceEmbed: Bool { plain == nil && (dit?.guidanceEmbed ?? false) }
 
     /// Load a bundled 2mini checkpoint (single `.safetensors`) and build DiT + VAE + DINOv2.
     /// Weights stay in their on-disk dtype (fp16) — upcasting to fp32 would double resident memory
@@ -31,23 +33,53 @@ public final class ShapeGenerator {
         }
         let bits = (quantize == 4 || quantize == 8) ? quantize : 4, group = 64
         if quantize == 4 || quantize == 8 {
-            dw = Self.quantizeWeights(dw, bits: quantize, group: group,
-                skip: ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"])
+            let skip = cfg?.plain == nil
+                ? ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"]
+                : ["x_embedder", "t_embedder", "final_layer", "norm", "gate"]
+            dw = Self.quantizeWeights(dw, bits: quantize, group: group, skip: skip)
             nw = Self.quantizeWeights(nw, bits: quantize, group: group, skip: ["embeddings"])
             eval(Array(dw.values)); eval(Array(nw.values))   // materialize the packed 4-bit, drop fp16
         }
-        self.dit = DiT(weights: dw, depth: cfg?.depth ?? 8, depthSingle: cfg?.depthSingle ?? 16,
-                       guidanceEmbed: cfg?.guidanceEmbed ?? false, bits: bits, groupSize: group)
+        if let plain = cfg?.plain {
+            self.dit = nil
+            self.plain = DiTPlain(weights: dw, heads: plain.heads, hidden: plain.hidden,
+                                  depth: plain.depth, moeLayers: plain.moeLayers,
+                                  experts: plain.experts, topK: plain.topK,
+                                  bits: bits, groupSize: group)
+        } else {
+            self.dit = DiT(weights: dw, depth: cfg?.depth ?? 8, depthSingle: cfg?.depthSingle ?? 16,
+                           guidanceEmbed: cfg?.guidanceEmbed ?? false, bits: bits, groupSize: group)
+            self.plain = nil
+        }
         // Audit fix (a): the ShapeVAE scale_factor is per-checkpoint (2mini 1.0188…, the whole 2.0
         // family 0.99909…, 2.1 1.00395…). It was previously hardcoded to the 2mini value, giving a
         // silent ~2% SDF-scale error on every non-mini model. Read it from config.yaml and pass it
         // through; fall back to the 2mini value when the config is absent.
         self.vae = VAE(weights: vw, scaleFactor: cfg?.scaleFactor ?? 1.0188137)
-        self.dino = DINOv2(weights: nw, bits: bits, groupSize: group)
+        self.dino = DINOv2(weights: nw, heads: cfg?.dinoHeads ?? 24, layers: cfg?.dinoLayers ?? 40,
+                           bits: bits, groupSize: group)
         self.numLatents = cfg?.numLatents ?? numLatents
     }
 
-    struct ModelConfig { let depth: Int; let depthSingle: Int; let guidanceEmbed: Bool; let numLatents: Int; let scaleFactor: Float }
+    struct PlainSpec {
+        let depth: Int
+        let hidden: Int
+        let heads: Int
+        let moeLayers: Int
+        let experts: Int
+        let topK: Int
+    }
+
+    struct ModelConfig {
+        let depth: Int
+        let depthSingle: Int
+        let guidanceEmbed: Bool
+        let numLatents: Int
+        let scaleFactor: Float
+        let plain: PlainSpec?
+        let dinoLayers: Int
+        let dinoHeads: Int
+    }
 
     /// Parse the per-model shape params from the checkpoint's sibling `config.yaml`
     /// (so mini / 2.0 / turbo variants all load correctly). Minimal key-scan — no YAML lib.
@@ -64,13 +96,26 @@ public final class ShapeGenerator {
             return nil
         }
         guard let d = value("depth").flatMap({ Int($0) }),
-              let ds = value("depth_single_blocks").flatMap({ Int($0) }),
               let nl = value("num_latents").flatMap({ Int($0) }) else { return nil }
+        let moe = value("num_moe_layers").flatMap { Int($0) }
+        // 2.0 / mini configs always carry depth_single_blocks. 2.1 plain does not.
+        if moe == nil && value("depth_single_blocks") == nil { return nil }
+        let ds = value("depth_single_blocks").flatMap { Int($0) } ?? 0
         // Audit fix (a): parse scale_factor; default to the 2mini value if the key is absent.
         let sf = value("scale_factor").flatMap { Float($0) } ?? 1.0188137142395404
+        let plain = moe.map { layers in
+            PlainSpec(depth: d,
+                      hidden: value("hidden_size").flatMap { Int($0) } ?? 2048,
+                      heads: value("num_heads").flatMap { Int($0) } ?? 16,
+                      moeLayers: layers,
+                      experts: value("num_experts").flatMap { Int($0) } ?? 8,
+                      topK: value("moe_top_k").flatMap { Int($0) } ?? 2)
+        }
         return ModelConfig(depth: d, depthSingle: ds,
                            guidanceEmbed: value("guidance_embed")?.lowercased() == "true",
-                           numLatents: nl, scaleFactor: sf)
+                           numLatents: nl, scaleFactor: sf, plain: plain,
+                           dinoLayers: value("dino_layers").flatMap { Int($0) } ?? 40,
+                           dinoHeads: value("dino_heads").flatMap { Int($0) } ?? 24)
     }
 
     /// Quantize the 2-D linear weights of a sub-model in place, skipping any path in `skip` and any
@@ -102,19 +147,26 @@ public final class ShapeGenerator {
         onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
         // Turbo/distilled models embed guidance and skip CFG → conditional embedding only.
         let embed = dino(pix)
-        let cond = dit.guidanceEmbed ? embed : concatenated([embed, dino.unconditional(1)], axis: 0)
+        let cond = guidanceEmbed ? embed : concatenated([embed, dino.unconditional(1)], axis: 0)
         eval(cond)
         if isCancelled() { return nil }
 
-        let pipe = Pipeline(dit: dit, vae: vae)
+        let pipe: Pipeline
+        if let plain {
+            pipe = Pipeline(plain: plain, vae: vae)
+        } else if let dit {
+            pipe = Pipeline(dit: dit, vae: vae)
+        } else {
+            return nil
+        }
         let noise = Sampler.noise(numLatents: numLatents, seed: seed)
-        let sigmas = dit.guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
+        let sigmas = guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
         // Decode a coarse preview from the in-progress latent at a few steps (a meshable
         // surface emerges partway through denoising; earlier steps are skipped when empty).
         let previewSteps: Set<Int> = onPreview == nil ? []
             : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(steps) * Float($0)).rounded()) })
         let lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
-                               guidanceEmbed: dit.guidanceEmbed, isCancelled: isCancelled) { i, n, curLat in
+                               guidanceEmbed: guidanceEmbed, isCancelled: isCancelled) { i, n, curLat in
             onProgress?(.init(stage: "Denoising (\(i)/\(n))", fraction: 0.1 + 0.6 * Float(i) / Float(n)))
             if previewSteps.contains(i), let onPreview {
                 let g = pipe.gridSDFOctree(latents: curLat, resolution: 48)

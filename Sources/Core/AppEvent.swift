@@ -85,4 +85,7 @@ struct BootReport: Equatable {
     var resumable: [ModelID: Int64] = [:]
     /// The onboarding-complete marker.
     var onboardingComplete: Bool = false
+    /// Single shape/paint slot chosen at onboarding. Nil when both were picked.
+    var preferredShape: ModelID?
+    var preferredPaint: ModelID?
 }

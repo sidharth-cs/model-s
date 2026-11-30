@@ -12,6 +12,8 @@ enum AppEffect: Equatable {
     case persistOnboardingComplete
     /// Persist which models have an unfinished install (drives Paused-on-relaunch).
     case persistInstallIntents(Set<ModelID>)
+    /// Remember the single shape/paint slot chosen during onboarding.
+    case persistModelPreference(shape: ModelID?, paint: ModelID?)
 
     // MARK: model install (§4.3)
 
