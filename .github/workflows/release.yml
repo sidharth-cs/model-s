@@ -52,4 +52,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/Modelr.zip
+          files: dist/Modelr2.zip

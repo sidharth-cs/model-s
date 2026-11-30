@@ -14,12 +14,12 @@
       <stop offset="1" stop-color="#533ACC" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="woolFront" x1="333" y1="334" x2="690" y2="806" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFFDF4"/>
-      <stop offset="1" stop-color="#E7E7F8"/>
+      <stop stop-color="#D4FF4A"/>
+      <stop offset="1" stop-color="#39FF14"/>
     </linearGradient>
     <linearGradient id="woolSide" x1="474" y1="391" x2="712" y2="769" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#D9D8F2"/>
-      <stop offset="1" stop-color="#A6A7D8"/>
+      <stop stop-color="#7CFF3C"/>
+      <stop offset="1" stop-color="#14A80A"/>
     </linearGradient>
     <linearGradient id="face" x1="389" y1="261" x2="633" y2="591" gradientUnits="userSpaceOnUse">
       <stop stop-color="#FFF7E5"/>
@@ -82,23 +82,23 @@
     <!-- Low-poly alpaca -->
     <g filter="url(#shadow)" stroke="#2C226D" stroke-width="5" stroke-linejoin="round">
       <!-- Back legs -->
-      <path d="m603 697 85 15-12 112-72 1-23-95 22-33Z" fill="#B9BADF"/>
-      <path d="m339 713 75-17 20 34-24 95h-70l-12-84 11-28Z" fill="#EFEFFA"/>
+      <path d="m603 697 85 15-12 112-72 1-23-95 22-33Z" fill="#149410"/>
+      <path d="m339 713 75-17 20 34-24 95h-70l-12-84 11-28Z" fill="#B8FF5A"/>
 
       <!-- Body facets -->
       <path d="m309 610 67-83 132-24 136 37 82 105-38 111-176 64-178-62-25-148Z" fill="url(#woolFront)"/>
       <path d="m508 503 136 37 82 105-117 22-101-164Z" fill="url(#woolSide)"/>
-      <path d="m609 667 117-22-38 111-176 64 97-153Z" fill="#979ACA"/>
-      <path d="m309 610 67-83 132-24-58 153-141-46Z" fill="#FFFFFF"/>
-      <path d="m309 610 141 46 62 164-178-62-25-148Z" fill="#D7D8F0"/>
-      <path d="m450 656 58-153 101 164-97 153-62-164Z" fill="#C2C3E5"/>
+      <path d="m609 667 117-22-38 111-176 64 97-153Z" fill="#0E7A08"/>
+      <path d="m309 610 67-83 132-24-58 153-141-46Z" fill="#E8FF6A"/>
+      <path d="m309 610 141 46 62 164-178-62-25-148Z" fill="#5CFF2E"/>
+      <path d="m450 656 58-153 101 164-97 153-62-164Z" fill="#2AD414"/>
 
       <!-- Neck facets -->
       <path d="m385 318 92-65 121 40 60 113-56 195-94 54-105-78-46-171 28-88Z" fill="url(#woolFront)"/>
-      <path d="m477 253 121 40 60 113-92 5-89-158Z" fill="#C4C5E7"/>
-      <path d="m566 411 92-5-56 195-94 54 58-244Z" fill="#A8AAD7"/>
-      <path d="m357 406 120-153 89 158-209-5Z" fill="#F8F7FC"/>
-      <path d="m357 406 209 5-58 244-105-78-46-171Z" fill="#E2E2F4"/>
+      <path d="m477 253 121 40 60 113-92 5-89-158Z" fill="#3AE018"/>
+      <path d="m566 411 92-5-56 195-94 54 58-244Z" fill="#149410"/>
+      <path d="m357 406 120-153 89 158-209-5Z" fill="#D4FF4A"/>
+      <path d="m357 406 209 5-58 244-105-78-46-171Z" fill="#8DFF3A"/>
 
       <!-- Ears -->
       <path d="m398 304-70-118 119 52-49 66Z" fill="#E9D5C6"/>
@@ -122,9 +122,9 @@
       <path d="m418 439 87 31v96l-86-48-1-79Z" fill="#E8B993"/>
 
       <!-- Forehead tuft -->
-      <path d="m382 296 31-91 50 36 42-56 31 68 54-23-8 84-72-24-55 35-73-29Z" fill="#FFFDF6"/>
-      <path d="m463 241 42-56 5 105-55 35 8-84Z" fill="#E4E4F4"/>
-      <path d="m505 185 31 68 54-23-8 84-72-24-5-105Z" fill="#C1C3E4"/>
+      <path d="m382 296 31-91 50 36 42-56 31 68 54-23-8 84-72-24-55 35-73-29Z" fill="#F4FF80"/>
+      <path d="m463 241 42-56 5 105-55 35 8-84Z" fill="#A8FF4A"/>
+      <path d="m505 185 31 68 54-23-8 84-72-24-5-105Z" fill="#3DDE18"/>
     </g>
 
     <!-- Face details stay crisp at small icon sizes -->

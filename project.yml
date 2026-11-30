@@ -17,7 +17,7 @@ settings:
     CODE_SIGN_STYLE: Manual
     PROVISIONING_PROFILE_SPECIFIER: ""
     ENABLE_HARDENED_RUNTIME: "NO"
-    MARKETING_VERSION: "0.1.0"
+    MARKETING_VERSION: "0.2.0"
     CURRENT_PROJECT_VERSION: "1"
     # Apple silicon only: MLX/Metal and Float16 paths do not build for x86_64.
     ARCHS: arm64
@@ -50,10 +50,10 @@ targets:
         product: HunyuanPaintMLX
     settings:
       base:
-        PRODUCT_NAME: Modelr
-        PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.Modelr
+        PRODUCT_NAME: Modelr2
+        PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.Modelr2
         GENERATE_INFOPLIST_FILE: "YES"
-        INFOPLIST_KEY_CFBundleDisplayName: Modelr
+        INFOPLIST_KEY_CFBundleDisplayName: Modelr2
         INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.graphics-design"
         INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 Zimeng"
         INFOPLIST_KEY_NSHighResolutionCapable: "YES"

@@ -18,7 +18,7 @@ build: gen
 # Apple-silicon-only Release build (Float16 has no x86_64 slice)
 release: gen
 	$(XCODEBUILD) -configuration Release ARCHS=arm64 CODE_SIGNING_ALLOWED=YES build
-	@echo "app: $(DERIVED)/Build/Products/Release/Modelr.app"
+	@echo "app: $(DERIVED)/Build/Products/Release/Modelr2.app"
 
 # Zip a signed Release app for distribution. `ditto` preserves the app bundle's
 # metadata and resource forks, unlike a plain `zip` invocation.
@@ -26,7 +26,7 @@ package: release
 	rm -rf dist
 	mkdir -p dist
 	ditto -c -k --sequesterRsrc --keepParent \
-		$(DERIVED)/Build/Products/Release/Modelr.app dist/Modelr.zip
+		$(DERIVED)/Build/Products/Release/Modelr2.app dist/Modelr2.zip
 
 test: gen
 	$(XCODEBUILD) CODE_SIGNING_ALLOWED=NO test
@@ -35,7 +35,7 @@ test: gen
 smoke: build
 	MODELR_UI_SMOKE=1 MODELR_SMOKE_MODEL=small \
 	MODELR_SMOKE_OUT=$(CURDIR)/docs/e2e/smoke-make \
-	$(DERIVED)/Build/Products/Debug/Modelr.app/Contents/MacOS/Modelr
+	$(DERIVED)/Build/Products/Debug/Modelr2.app/Contents/MacOS/Modelr2
 
 clean:
 	rm -rf $(DERIVED)
