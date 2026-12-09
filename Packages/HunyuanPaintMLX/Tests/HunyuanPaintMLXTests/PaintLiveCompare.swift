@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 import XCTest
 @testable import HunyuanPaintMLX
 
@@ -11,6 +12,20 @@ final class PaintLiveCompare: XCTestCase {
         let root = NSHomeDirectory() + "/Library/Application Support/Modelr/models/.compat/paint-large"
         let mesh = loadMesh(try XCTUnwrap(env["PAINT_MESH"]))
         let image = try XCTUnwrap(env["PAINT_IMAGE"]), out = try XCTUnwrap(env["PAINT_OUT"])
+        func parseDT(_ s: String?) -> DType {
+            switch s { case "fp32": return .float32; case "bf16": return .bfloat16; default: return .float16 }
+        }
+        if let allDT = env["PAINT_DTYPE_ALL"] {
+            PaintPipeline.pbrDTypes = .all(parseDT(allDT))
+        } else {
+            PaintPipeline.pbrDTypes = PaintDTypes(
+                vae: parseDT(env["PAINT_DT_VAE"]),
+                dino: parseDT(env["PAINT_DT_DINO"]),
+                dual: parseDT(env["PAINT_DT_DUAL"]),
+                unet: parseDT(env["PAINT_DT_UNET"]),
+                sr: parseDT(env["PAINT_DT_SR"])
+            )
+        }
         let quant = Int(env["PAINT_QUANT"] ?? "0") ?? 0
         let guidance = Float(env["PAINT_GUIDANCE"] ?? "3.0") ?? 3.0
         let pipe = PaintPipeline(weightsRoot: root, steps: Int(env["PAINT_STEPS"] ?? "20") ?? 20, tex: 4096, superRes: true, quantBits: quant)

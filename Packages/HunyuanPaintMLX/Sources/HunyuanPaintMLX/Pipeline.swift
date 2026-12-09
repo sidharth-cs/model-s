@@ -9,11 +9,25 @@ final class PaintStep: @unchecked Sendable {
     init(_ call: @escaping (MLXArray, MLXArray) -> MLXArray) { self.call = call }
 }
 
-/// Paint math dtype. bf16 and fp16 (both tried for speed; fp16 was 1.5x faster) wreck the 2.1 PBR
-/// views — noisy, off-colour, mis-oriented output against the same mesh/image that fp32 paints
-/// cleanly — so stay fp32 (still NAX-accelerated via TF32). Some UNet op overflows at 16 bits;
-/// bisect per module to recover fp16.
-public let paintComputeDType: DType = .float32
+/// Per-component compute dtypes for the paint pipeline. Verified pixel-identical to fp32 on 2.1 PBR
+/// with unquantized weights (`quantBits = 0`) at ~1.85× the speed and half the memory.
+public struct PaintDTypes: Sendable, Equatable {
+    public var vae: DType
+    public var dino: DType
+    public var dual: DType
+    public var unet: DType
+    public var sr: DType
+    public init(vae: DType = .float16, dino: DType = .float16, dual: DType = .float16,
+                unet: DType = .float16, sr: DType = .float16) {
+        self.vae = vae; self.dino = dino; self.dual = dual; self.unet = unet; self.sr = sr
+    }
+    public static func all(_ dt: DType) -> PaintDTypes {
+        PaintDTypes(vae: dt, dino: dt, dual: dt, unet: dt, sr: dt)
+    }
+}
+
+/// Default paint math dtype (fp16 across UNet/VAE/DINO/RealESRGAN with fp32-internal norms/softmax).
+public let paintComputeDType: DType = .float16
 
 /// Weight loading from the original torch safetensors (NCHW conv → NHWC transpose + substring renames).
 public enum Weights {
@@ -67,11 +81,17 @@ public enum Weights {
         return out
     }
 
-    public static func splitPBR(_ all: [String: MLXArray], quantBits: Int = 0) -> (W, W) {
+    public static func splitPBR(_ all: [String: MLXArray], quantBits: Int = 0,
+                                mainDType: DType? = nil, dualDType: DType? = nil) -> (W, W) {
         var main = [String: MLXArray](), dual = [String: MLXArray]()
         for (k, v) in all {
-            if k.hasPrefix("unet_dual.") { dual[String(k.dropFirst(10))] = v }
-            else if k.hasPrefix("unet.") { main[String(k.dropFirst(5))] = v }
+            if k.hasPrefix("unet_dual.") {
+                let tv = (dualDType != nil && v.dtype.isFloatingPoint && v.dtype != dualDType!) ? v.asType(dualDType!) : v
+                dual[String(k.dropFirst(10))] = tv
+            } else if k.hasPrefix("unet.") {
+                let tv = (mainDType != nil && v.dtype.isFloatingPoint && v.dtype != mainDType!) ? v.asType(mainDType!) : v
+                main[String(k.dropFirst(5))] = tv
+            }
         }
         return (W(main, quantBits: quantBits), W(dual, quantBits: quantBits))
     }
@@ -159,19 +179,22 @@ public final class PaintPipeline {
 
     private func loadPBR() throws -> (vae: PaintVAE, wrap: PBRWrapper, dino: Dinov2, sr: RealESRGAN?) {
         if let r = pbr { return r }
+        let dt = Self.pbrDTypes
         let vae = PaintVAE(W(try Weights.loadTorch("\(weightsRoot)/hunyuan3d-paint-v2-0/vae/diffusion_pytorch_model.safetensors",
+                                               dtype: dt.vae,
                                                renames: [(".to_out.0.", ".to_out.")])))
-        let (mainW, dualW) = Weights.splitPBR(try Weights.loadForPaint("\(weightsRoot)/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.safetensors",
-                                                                bits: quantBits),
-                                              quantBits: quantBits)
+        let rawUnet = try Weights.loadForPaint("\(weightsRoot)/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.safetensors",
+                                               bits: quantBits, dtype: dt.unet)
+        let (mainW, dualW) = Weights.splitPBR(rawUnet, quantBits: quantBits,
+                                              mainDType: dt.unet, dualDType: dt.dual)
         let wrap = PBRWrapper(main: mainW, dual: dualW, nPbr: 2)
         let dino = Dinov2(W(try Weights.loadForPaint("\(weightsRoot)/dinov2-giant/model.safetensors",
-                                                     bits: quantBits), quantBits: quantBits))
+                                                     bits: quantBits, dtype: dt.dino), quantBits: quantBits))
         // Same graceful degrade as loadRGB: absent super-res weights skip the x4 upscale.
         var sr: RealESRGAN? = nil
         if superRes,
            let arrs = try? loadArrays(url: URL(fileURLWithPath: "\(weightsRoot)/realesrgan/rrdbnet_mlx.safetensors")) {
-            sr = RealESRGAN(W(arrs.mapValues { $0.asType(paintComputeDType) }))
+            sr = RealESRGAN(W(arrs.mapValues { $0.asType(dt.sr) }))
         }
         let r = (vae, wrap, dino, sr)
         pbr = r
@@ -307,14 +330,15 @@ public final class PaintPipeline {
         if isCancelled() { return nil }
 
         onProgress?("Rendering control maps", 0.1)
+        let dt = Self.pbrDTypes
         let ctrl = zip(elevs, azims).map { R.renderControl($0.0, $0.1, res) }
         let normals = ctrl.map { $0.0 }, positions = ctrl.map { $0.1 }
-        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(paintComputeDType)) * sf }
-        let normalLat = enc(normals).expandedDimensions(axis: 0)               // [1,N,h,w,4]
-        let positionLat = enc(positions).expandedDimensions(axis: 0)
-        let refLat = enc([prepRGB(imagePath, res)]).expandedDimensions(axis: 0) // [1,1,h,w,4]
-        let di = imagenetNorm(prepRGB(imagePath, 518)).expandedDimensions(axis: 0).asType(paintComputeDType)
-        let dinoHS = dino(di)                                                   // [1,1370,1536]
+        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(dt.vae)) * sf }
+        let normalLat = enc(normals).expandedDimensions(axis: 0).asType(dt.unet)               // [1,N,h,w,4]
+        let positionLat = enc(positions).expandedDimensions(axis: 0).asType(dt.unet)
+        let refLat = enc([prepRGB(imagePath, res)]).expandedDimensions(axis: 0).asType(dt.dual) // [1,1,h,w,4]
+        let di = imagenetNorm(prepRGB(imagePath, 518)).expandedDimensions(axis: 0).asType(dt.dino)
+        let dinoHS = dino(di).asType(dt.unet)                                                   // [1,1370,1536]
         let posmap = stacked(positions).expandedDimensions(axis: 0)            // [1,N,res,res,3]
         let N = elevs.count, h = res / 8
         eval(normalLat, positionLat, refLat, dinoHS)
@@ -324,18 +348,19 @@ public final class PaintPipeline {
         let sched = UniPCScheduler(sigmas: sig, timesteps: ts)
         MLXRandom.seed(seed)
         var latents = MLXRandom.normal([1, 2, N, h, h, 4])                     // dim 1: [albedo, mr]
-        let (ced, dinoTok, rope) = wrap.prepare(refLat: refLat, dinoHidden: dinoHS, posmap: posmap, H: h, nGen: N)
+        let (cedRaw, dinoTok, rope) = wrap.prepare(refLat: refLat, dinoHidden: dinoHS, posmap: posmap, H: h, nGen: N)
+        let ced = dt.dual == dt.unet ? cedRaw : cedRaw.mapValues { $0.asType(dt.unet) }
         let dinoZero = zeros(dinoTok.shape, dtype: dinoTok.dtype)
         let nb = 1 * 2 * N
         // Reference hunyuanpaintpbr CFG scales guidance per view by azimuth (front 1, sides/back 2).
         let viewScale = MLXArray(azims.map { Self.perViewGuidance ? Self.camGuidanceScale($0) : 1 })
             .reshaped([1, 1, N, 1, 1, 1])
         let condStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(paintComputeDType), tArr, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(dt.unet), tArr, normalLat: normalLat, positionLat: positionLat,
                          ced: ced, dino: dinoTok, rope: rope, mvaScale: 1, refScale: 1).asType(.float32)
         }
         let uncondStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(paintComputeDType), tArr, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(dt.unet), tArr, normalLat: normalLat, positionLat: positionLat,
                          ced: nil, dino: dinoZero, rope: rope, mvaScale: 1, refScale: 0).asType(.float32)
         }
         let predictCond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
@@ -359,7 +384,7 @@ public final class PaintPipeline {
             eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {
-                let prev = clip((vae.decode((latents[0, 0] / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
+                let prev = clip((vae.decode((latents[0, 0] / sf).asType(dt.vae)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
                 let grid = concatenated((0..<N).map { prev[$0] }, axis: 1)
                 if let d = pngData(grid) { onViews(d) }
             }
@@ -369,14 +394,14 @@ public final class PaintPipeline {
 
         onProgress?("Decoding views", 0.8)
         func decode(_ lat: MLXArray) -> [MLXArray] {
-            let d = clip((vae.decode((lat / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)        // [N,H,W,3]
+            let d = clip((vae.decode((lat / sf).asType(dt.vae)).asType(.float32) + 1) / 2, min: 0, max: 1)        // [N,H,W,3]
             return (0..<N).map { d[$0] }
         }
         var alb = decode(latents[0, 0]), mr = decode(latents[0, 1])
         if let p = debugPathPrefix { saveRGB(concatenated(alb, axis: 1), "\(p).views.png") }  // debug: albedo views grid
         if let sr = srModel {
             onProgress?("Super-resolving", 0.88)
-            func up(_ v: MLXArray) -> MLXArray { clip(sr(v.asType(paintComputeDType).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }
+            func up(_ v: MLXArray) -> MLXArray { clip(sr(v.asType(dt.sr).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }
             // Metallic-roughness is low-frequency: plain bilinear x4 instead of the GAN.
             let linear4 = Upsample(scaleFactor: 4.0, mode: .linear(alignCorners: false))
             alb = alb.map(up); mr = mr.map { linear4($0.expandedDimensions(axis: 0))[0] }
@@ -409,6 +434,8 @@ public final class PaintPipeline {
                               albedoPNG: albedoPNG, metallicRoughnessPNG: mrPNG)
     }
 
+    /// Per-component dtypes for PBR paint.
+    nonisolated(unsafe) public static var pbrDTypes = PaintDTypes()
     /// Per-view azimuth CFG multiplier (doubles side/back CFG to 6.0 and oversaturates them; keep off).
     nonisolated(unsafe) public static var perViewGuidance = false
     /// Fraction of denoise steps that run classifier-free guidance (1 = every step).

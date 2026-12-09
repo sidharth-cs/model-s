@@ -117,7 +117,7 @@ public struct PBRWrapper {
                                                rope: [Int: (MLXArray, MLXArray)]) {
         let B = refLat.dim(0), nRef = refLat.dim(1)
         let rl = refLat.reshaped([B * nRef, H, refLat.dim(3), 4])
-        let refText = broadcast(w.a("learned_text_clip_ref").expandedDimensions(axis: 0), to: [B * nRef, 77, 1024])
+        let refText = broadcast(w.a("learned_text_clip_ref").asType(rl.dtype).expandedDimensions(axis: 0), to: [B * nRef, 77, 1024])
         let xa = XAttn(mode: "w", numInBatch: nRef, nPbr: 1)
         let dual = PaintUNet(wd, pbr: true)   // dual ref unet uses PBR blocks with all use-flags OFF
         _ = dual(rl, zeros([B * nRef]), refText, xattn: xa)             // writes xa.conditionEmbed
