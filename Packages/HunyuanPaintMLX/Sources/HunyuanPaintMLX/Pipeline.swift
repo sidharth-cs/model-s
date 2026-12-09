@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXNN
 import MLXRandom
 
 /// Lets `compile` see a Sendable value while the UNet weights stay off its capture list.
@@ -347,8 +348,15 @@ public final class PaintPipeline {
             if isCancelled() { return nil }
             let tArr = MLXArray(Array(repeating: Float(t), count: nb))
             let vc = predictCond(latents, tArr)
-            let vu = predictUncond(latents, tArr)
-            latents = sched.step(vu + guidance * viewScale * (vc - vu), t, latents); eval(latents)
+            // Guidance only shapes the early steps; the last ones just refine, so skip the
+            // unconditional pass there (saves ~(1 - guidanceStepFraction)/2 of the UNet calls).
+            if Float(i) < Self.guidanceStepFraction * Float(ts.count) {
+                let vu = predictUncond(latents, tArr)
+                latents = sched.step(vu + guidance * viewScale * (vc - vu), t, latents)
+            } else {
+                latents = sched.step(vc, t, latents)
+            }
+            eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {
                 let prev = clip((vae.decode((latents[0, 0] / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
@@ -369,10 +377,20 @@ public final class PaintPipeline {
         if let sr = srModel {
             onProgress?("Super-resolving", 0.88)
             func up(_ v: MLXArray) -> MLXArray { clip(sr(v.asType(paintComputeDType).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }
-            alb = alb.map(up); mr = mr.map(up)
+            // Metallic-roughness is low-frequency: plain bilinear x4 instead of the GAN.
+            let linear4 = Upsample(scaleFactor: 4.0, mode: .linear(alignCorners: false))
+            alb = alb.map(up); mr = mr.map { linear4($0.expandedDimensions(axis: 0))[0] }
             eval(alb[0])
         }
         if isCancelled() { return nil }
+
+        if projectReference, let front = elevs.indices.first(where: { elevs[$0] == 0 && azims[$0] == 0 }) {
+            onProgress?("Matching reference", 0.92)
+            let H = alb[front].dim(0)
+            alb = ReferenceProjection.apply(views: alb, front: front, silhouette: R.silhouette(0, 0, H),
+                                            imagePath: imagePath)
+            eval(alb)
+        }
 
         onProgress?("Baking textures", 0.93)
         let (texs, covered) = R.bakeMulti([alb, mr], elevs, azims, textureSize: tex, exp: bakeExp, weights: vw)
@@ -392,6 +410,10 @@ public final class PaintPipeline {
     }
 
     nonisolated(unsafe) public static var perViewGuidance = true
+    /// Fraction of denoise steps that run classifier-free guidance (1 = every step).
+    nonisolated(unsafe) public static var guidanceStepFraction: Float = 0.6
+    /// Paste the aligned input photo onto the front view before baking (see ReferenceProjection).
+    public var projectReference = true
 
     /// `cam_mapping` from hy3dpaint/hunyuanpaintpbr/pipeline.py.
     static func camGuidanceScale(_ azim: Float) -> Float {

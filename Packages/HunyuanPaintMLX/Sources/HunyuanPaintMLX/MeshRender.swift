@@ -131,6 +131,28 @@ public final class MeshRender {
         return (normal, position)
     }
 
+    /// Rendered mesh coverage [res,res] (bool) for one camera, in the same pixel grid as views.
+    public func silhouette(_ elev: Float, _ azim: Float, _ res: Int) -> MLXArray {
+        let (_, pc) = project(vtxPos, elev, azim)
+        let (fi, _) = SwiftRaster.rasterize(pc, faceArr, res)
+        return (fi .> 0).reshaped([res, res])
+    }
+
+    /// Box blur of [H,W,C] with radius r (window 2r+1, edge-normalized), via cumulative sums.
+    static func boxBlur(_ x: MLXArray, _ r: Int) -> MLXArray {
+        func along(_ a: MLXArray, _ axis: Int) -> MLXArray {
+            let n = a.dim(axis)
+            var padShape = a.shape; padShape[axis] = 1
+            let c = concatenated([zeros(padShape, dtype: a.dtype), cumsum(a, axis: axis)], axis: axis)
+            let hi = MLXArray((0 ..< n).map { Int32(min(n, $0 + r + 1)) })
+            let lo = MLXArray((0 ..< n).map { Int32(max(0, $0 - r)) })
+            var cnt = Array(repeating: 1, count: a.ndim); cnt[axis] = n
+            let count = (hi - lo).asType(a.dtype).reshaped(cnt)
+            return (take(c, hi, axis: axis) - take(c, lo, axis: axis)) / count
+        }
+        return along(along(x, 0), 1)
+    }
+
     /// UV-space rasterize → (tex_pos [T,T,3], tex_nrm [T,T,3], mask [T,T] bool).
     public func uvRasterize(_ texRes: Int) -> (MLXArray, MLXArray, MLXArray) {
         let nv = vtxUv.dim(0)
@@ -183,7 +205,10 @@ public final class MeshRender {
         let nsets = viewSets.count
         var accs = (0..<nsets).map { _ in MLX.zeros([K, 3]) }
         var wsum = MLX.zeros([K, 1])
-        let cosThr = cos(75.0 * Float.pi / 180)
+        var bestW = MLX.zeros([K, 1])
+        var bests = (0..<nsets).map { _ in MLX.zeros([K, 3]) }
+        // Soft grazing cutoff (was a hard 75°): full weight to 65°, fading to zero at 80°.
+        let cosLo = cos(80.0 * Float.pi / 180), cosHi = cos(65.0 * Float.pi / 180)
         let proj = MLXArray(projM, [4, 4])
         let vertPosw = concatenated([vtxPos, ones([vtxPos.dim(0), 1])], axis: 1)
         for vi in 0..<elevs.count {
@@ -205,20 +230,41 @@ public final class MeshRender {
             let ci = clip(colF.asType(.int32), min: 0, max: Int32(Wd - 1))
             let flat = ri * Int32(Wd) + ci
             let covAt = take(covd, flat, axis: 0)
+            // Fade weights near the view's silhouette, where samples bleed background colour.
+            let edgeR = max(2, H / 256)
+            let soft = MeshRender.boxBlur(covd.asType(.float32).reshaped([H, Wd, 1]), edgeR).reshaped([H * Wd])
+            let edgeW = clip((take(soft, flat, axis: 0) - 0.5) * 2, min: 0, max: 1)
             let depthAt = take(depthMap, flat, axis: 0)
             let vis = (inside .&& covAt .&& (abs(zc - depthAt) .< eps)).asType(.float32)
             let camN = matmul(Nn, mv[0..<3, 0..<3].transposed(1, 0))
             let nrm = sqrt(sum(camN * camN, axis: 1))
             let cosv = -camN[0..., 2] / clip(nrm, min: 1e-8, max: Float.greatestFiniteMagnitude)
-            let cosw = MLX.where(cosv .>= cosThr, pow(clip(cosv, min: 0, max: Float.greatestFiniteMagnitude), exp), MLXArray(Float(0))) * w[vi]
-            let wgt = (vis * cosw).reshaped([K, 1])
+            let ramp = clip((cosv - cosLo) / (cosHi - cosLo), min: 0, max: 1)
+            let cosw = pow(clip(cosv, min: 0, max: 1), exp) * ramp * w[vi]
+            let wgt = (vis * cosw * edgeW).reshaped([K, 1])
             wsum = wsum + wgt
+            let better = wgt .> bestW
+            bestW = maximum(bestW, wgt)
             let rfc = clip(rowF, min: 0, max: Float(H - 1)), cfc = clip(colF, min: 0, max: Float(Wd - 1))
-            for si in 0..<nsets { accs[si] = accs[si] + MeshRender.bilinear(viewSets[si][vi], rfc, cfc) * wgt }
+            for si in 0..<nsets {
+                let sample = MeshRender.bilinear(viewSets[si][vi], rfc, cfc)
+                accs[si] = accs[si] + sample * wgt
+                bests[si] = MLX.where(better, sample, bests[si])
+            }
+            eval(wsum, bestW)
         }
         let wsafe = clip(wsum, min: 1e-8, max: Float.greatestFiniteMagnitude)
         let covered = (wsum[0..., 0] .> 1e-8).reshaped([T, T])
-        let texs = accs.map { ($0 / wsafe).reshaped([T, T, 3]) }
+        // Two-band blend: colour (low frequencies) from the weighted mean of all views, detail
+        // (high frequencies) from the single best-facing view, so averaging no longer blurs detail.
+        let cov = covered.asType(.float32).reshaped([T, T, 1])
+        let r = max(2, T / 1024)
+        let covBlur = clip(MeshRender.boxBlur(cov, r), min: 1e-6, max: 1)
+        func low(_ x: MLXArray) -> MLXArray { MeshRender.boxBlur(x * cov, r) / covBlur }
+        let texs = (0..<nsets).map { si -> MLXArray in
+            let mean = (accs[si] / wsafe).reshaped([T, T, 3]), best = bests[si].reshaped([T, T, 3])
+            return clip(low(mean) + (best - low(best)), min: 0, max: 1) * cov
+        }
         return (texs, covered)
     }
 

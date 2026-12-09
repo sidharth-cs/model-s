@@ -128,7 +128,7 @@ public enum ImageX {
     // MARK: - Straight-alpha PNG decode
 
     /// Decoded image: flat RGBA `[Float]` in [0,1], row-major `H*W*4`, plus whether alpha existed.
-    private struct Decoded {
+    struct Decoded {
         var rgba: [Float]
         var width: Int
         var height: Int
@@ -139,7 +139,7 @@ public enum ImageX {
     /// Reads raw provider bytes (no CGContext draw, which would premultiply); honors
     /// `bytesPerRow`, `bitsPerPixel`, byte order, and `CGImageAlphaInfo`. If the source is
     /// premultiplied, un-premultiplies by dividing rgb by alpha where alpha > 0.
-    private static func decodeStraightRGBA(_ path: String) -> Decoded? {
+    static func decodeStraightRGBA(_ path: String) -> Decoded? {
         let url = URL(fileURLWithPath: path)
         guard let srcRef = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(srcRef, 0, nil)
