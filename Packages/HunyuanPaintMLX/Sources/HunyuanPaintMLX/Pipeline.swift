@@ -440,8 +440,9 @@ public final class PaintPipeline {
     nonisolated(unsafe) public static var perViewGuidance = false
     /// Fraction of denoise steps that run classifier-free guidance (1 = every step).
     nonisolated(unsafe) public static var guidanceStepFraction: Float = 1  // 0.6 left side views as pure noise
-    /// Paste the aligned input photo onto the front view before baking (see ReferenceProjection).
-    public var projectReference = true
+    /// Paste the aligned input photo onto the front view before baking (off by default: perspective
+    /// 2D photos drift off orthographic 3D sculpted features like eyes/beaks/buttons).
+    public var projectReference = false
 
     /// `cam_mapping` from hy3dpaint/hunyuanpaintpbr/pipeline.py.
     static func camGuidanceScale(_ azim: Float) -> Float {
