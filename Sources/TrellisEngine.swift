@@ -7,7 +7,7 @@ import simd
 final class TrellisEngine {
     static let pathDefaultsKey = "trellisMacDirectory"
 
-    /// Auto-detect a local `trellis-mac` installation (UserDefaults, env var, or default Desktop path).
+    /// Auto-detect a local `trellis-mac` installation (UserDefaults, `TRELLIS_MAC_DIR` env var, or `~/trellis-mac`).
     static func locateInstall() -> (python: URL, script: URL, dir: URL)? {
         let fm = FileManager.default
         var candidates: [URL] = []
@@ -18,7 +18,6 @@ final class TrellisEngine {
             candidates.append(URL(fileURLWithPath: env))
         }
         let home = fm.homeDirectoryForCurrentUser
-        candidates.append(home.appendingPathComponent("Desktop/video maker/trellis-mac"))
         candidates.append(home.appendingPathComponent("trellis-mac"))
 
         for dir in candidates {
