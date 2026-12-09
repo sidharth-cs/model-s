@@ -74,7 +74,7 @@ final class DetailMapBakerTests: XCTestCase {
         var pos: [SIMD3<Float>] = []
         for y in 0..<3 {
             for x in 0..<3 {
-                let z: Float = (x == 1 && y == 1) ? 1.0 : 0.0
+                let z: Float = (x == 1 && y == 1) ? 0.2 : 0.0
                 pos.append(SIMD3<Float>(Float(x), Float(y), z))
             }
         }
@@ -91,6 +91,12 @@ final class DetailMapBakerTests: XCTestCase {
         XCTAssertEqual(smoothed[0], pos[0], "open boundary vertex must remain pinned")
         XCTAssertLessThan(smoothed[4].z, pos[4].z, "interior spike should smooth down")
         XCTAssertTrue(smoothed.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
+
+        // 90° fold through the middle row: the crease vertex (1,1,0) stays put.
+        var fold = pos.map { SIMD3<Float>($0.x, $0.y, 0) }
+        for x in 0..<3 { fold[6 + x] = SIMD3<Float>(Float(x), 1, 1) }
+        let folded = MeshDecimator.taubinSmooth(positions: fold, faces: faces, iterations: 2)
+        XCTAssertEqual(folded[4], fold[4], "crease vertex must stay pinned")
 
         XCTAssertEqual(PaintQuality.max.res, 768)
     }

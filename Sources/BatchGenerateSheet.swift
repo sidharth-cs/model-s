@@ -41,7 +41,7 @@ struct BatchGenerateSheet: View {
                 Toggle("Remove background automatically", isOn: $removeBackground)
 
                 HStack(spacing: 12) {
-                    Text("Shape model").frame(width: 96, alignment: .leading)
+                    Text("Shape model").frame(width: 120, alignment: .leading)
                     Picker("", selection: $shapeModel) {
                         ForEach(ShapeModel.allCases) { m in
                             Text(m.label).tag(m)
@@ -49,10 +49,11 @@ struct BatchGenerateSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .frame(maxWidth: .infinity)
                 }
 
                 HStack(spacing: 12) {
-                    Text("Shape quality").frame(width: 96, alignment: .leading)
+                    Text("Shape quality").frame(width: 120, alignment: .leading)
                     Picker("", selection: $shapeQuality) {
                         ForEach(QualityPreset.ordered) { q in
                             Text(q.label).tag(q)
@@ -60,6 +61,7 @@ struct BatchGenerateSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .frame(maxWidth: .infinity)
                 }
 
                 Divider()
@@ -68,7 +70,7 @@ struct BatchGenerateSheet: View {
 
                 if paintEnabled {
                     HStack(spacing: 12) {
-                        Text("Paint model").frame(width: 96, alignment: .leading)
+                        Text("Paint model").frame(width: 120, alignment: .leading)
                         Picker("", selection: $paintModel) {
                             ForEach(PaintModel.allCases) { m in
                                 Text(m.label).tag(m)
@@ -76,10 +78,11 @@ struct BatchGenerateSheet: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .frame(maxWidth: .infinity)
                     }
 
                     HStack(spacing: 12) {
-                        Text("Paint quality").frame(width: 96, alignment: .leading)
+                        Text("Paint quality").frame(width: 120, alignment: .leading)
                         Picker("", selection: $paintQuality) {
                             ForEach(PaintQuality.ordered) { q in
                                 Text(q.label).tag(q)
@@ -87,13 +90,14 @@ struct BatchGenerateSheet: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        .frame(maxWidth: .infinity)
                     }
                 }
 
                 Divider()
 
                 HStack(spacing: 10) {
-                    Text("Auto-export GLB").frame(width: 96, alignment: .leading)
+                    Text("Auto-export GLB").frame(width: 120, alignment: .leading)
                     if let dir = exportDirectory {
                         Text(dir.lastPathComponent)
                             .font(.callout)
@@ -151,7 +155,7 @@ struct BatchGenerateSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 500)
+        .frame(width: 620)
         .onAppear { initializeDefaults() }
     }
 

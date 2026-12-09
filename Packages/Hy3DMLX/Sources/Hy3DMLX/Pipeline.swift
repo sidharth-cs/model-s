@@ -126,8 +126,8 @@ public struct Pipeline {
     /// latents [1,N,64] -> dense (R+1)^3 SDF grid (MLXArray, float32).
     public func gridSDF(latents: MLXArray, resolution R: Int, bound: Float = 1.01,
                         numChunks: Int = 50000) -> MLXArray {
-        let kv = vae.decode(latents / vae.scaleFactor)
-        eval(kv)
+        let ctx = vae.geoContext(vae.decode(latents / vae.scaleFactor))
+        eval(ctx.k, ctx.v)
         let n = R + 1
         let step = 2 * bound / Float(R)
         let ax = MLXArray((0 ... R).map { -bound + Float($0) * step })   // exact endpoints
@@ -141,7 +141,7 @@ public struct Pipeline {
         while s < total {
             let e = Swift.min(s + numChunks, total)
             let q = xyz[s ..< e].expandedDimensions(axis: 0)            // [1,P,3]
-            let sdf = vae.geoDecoder(q, kv).reshaped([-1]).asType(.float32)
+            let sdf = vae.geoDecoder(q, context: ctx).reshaped([-1]).asType(.float32)
             eval(sdf)
             chunks.append(sdf)
             s = e
@@ -150,13 +150,13 @@ public struct Pipeline {
     }
 
     /// Evaluate the geo-decoder SDF at arbitrary query points (flat P*3 coords) -> [P].
-    func decodePoints(kv: MLXArray, pts: [Float], count P: Int, numChunks: Int) -> [Float] {
+    func decodePoints(ctx: VAE.GeoContext, pts: [Float], count P: Int, numChunks: Int) -> [Float] {
         var out = [Float](); out.reserveCapacity(P)
         var s = 0
         while s < P {
             let e = Swift.min(s + numChunks, P)
             let q = MLXArray(Array(pts[(s * 3) ..< (e * 3)]), [1, e - s, 3])
-            let sdf = vae.geoDecoder(q, kv).reshaped([-1]).asType(.float32)
+            let sdf = vae.geoDecoder(q, context: ctx).reshaped([-1]).asType(.float32)
             eval(sdf)
             out.append(contentsOf: sdf.asArray(Float.self))
             s = e
@@ -170,7 +170,7 @@ public struct Pipeline {
     public func gridSDFOctree(latents: MLXArray, resolution R: Int = 256, bound: Float = 1.01,
                               minResolution: Int = 63, mcLevel: Float = 0.0,
                               numChunks: Int = 32768) -> MLXArray {
-        let kv = vae.decode(latents / vae.scaleFactor); eval(kv)
+        let ctx = vae.geoContext(vae.decode(latents / vae.scaleFactor)); eval(ctx.k, ctx.v)
         let bmin = -bound, bsize = 2 * bound
         var resList: [Int] = []
         var r = R
@@ -192,7 +192,7 @@ public struct Pipeline {
                 }
             }
         }
-        var grid = decodePoints(kv: kv, pts: coarse, count: n0 * n0 * n0, numChunks: numChunks)
+        var grid = decodePoints(ctx: ctx, pts: coarse, count: n0 * n0 * n0, numChunks: numChunks)
         var gn = n0
 
         for li in 1 ..< resList.count {
@@ -222,7 +222,7 @@ public struct Pipeline {
                     }
                 }
             }
-            let vals = decodePoints(kv: kv, pts: pts, count: nidx.count, numChunks: numChunks)
+            let vals = decodePoints(ctx: ctx, pts: pts, count: nidx.count, numChunks: numChunks)
             var newGrid = [Float](repeating: Float.nan, count: gs * gs * gs)
             for m in 0 ..< nidx.count { newGrid[nidx[m]] = vals[m] }
             grid = newGrid; gn = gs

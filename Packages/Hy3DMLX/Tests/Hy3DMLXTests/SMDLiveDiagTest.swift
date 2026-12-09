@@ -5,35 +5,28 @@ import MLX
 import XCTest
 @testable import Hy3DMLX
 
+/// Opt-in live check against the installed 2.1 + SMD weights:
+/// `RUN_LIVE_SMD_DIAG=1 SMD_DIAG_IMAGE=/path/input.png swift test --filter SMDLiveDiagTest`
 final class SMDLiveDiagTest: XCTestCase {
-    func testLiveSMDLoadAndGenerate() throws {
-        guard ProcessInfo.processInfo.environment["RUN_LIVE_SMD_DIAG"] == "1" else { return }
-        let weights = URL(fileURLWithPath: "/Users/sid/Library/Application Support/Modelr/models/shape-21/dit.safetensors")
-        let imgURL = URL(fileURLWithPath: "/Users/sid/Library/Application Support/Modelr/projects/CE21CE3B-6BEE-4EC2-A816-0FE83F807C41/input.png")
+    func testLiveSMDGeneratesMesh() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["RUN_LIVE_SMD_DIAG"] == "1" else { return }
+        let root = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Application Support/Modelr/models")
+        let weights = root.appendingPathComponent("shape-21/dit.safetensors")
+        let adapter = root.appendingPathComponent("shape-21-smd/lora/lora.safetensors")
+        let imgURL = URL(fileURLWithPath: try XCTUnwrap(env["SMD_DIAG_IMAGE"]))
+        let quant = Int(env["SMD_DIAG_QUANT"] ?? "0") ?? 0
         let src = try XCTUnwrap(CGImageSourceCreateWithURL(imgURL as CFURL, nil))
         let cg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
-        let pix = try XCTUnwrap(Preprocess.dinoPixels(cgImage: cg))
 
-        func stats(_ name: String, _ a: MLXArray) {
-            let f = a.asType(.float32); eval(f)
-            let arr = f.asArray(Float.self)
-            let fin = arr.filter(\.isFinite)
-            let mn = fin.min() ?? 0, mx = fin.max() ?? 0
-            let pos = fin.filter { $0 > 0 }.count
-            print("\(name): min=\(mn) max=\(mx) pos=\(pos)/\(fin.count)")
-            fflush(stdout)
-        }
-
-        let genStock = try ShapeGenerator(weightsURL: weights, adapterURL: nil, quantize: 8)
-        let emb = genStock.dino(pix)
-        let cond = concatenated([emb, genStock.dino.unconditional(1)], axis: 0); eval(cond)
-        let pipe = Pipeline(plain: try XCTUnwrap(genStock.plain), vae: genStock.vae)
-        let noise = Sampler.noise(numLatents: genStock.numLatents, seed: 42)
-        let sig = Sampler.flowMatchSigmas(12)
-        let lat = pipe.denoise(cond: cond, noise: noise, sigmas: sig, guidance: 5.0, guidanceEmbed: false)
-        stats("Stock 2.1 (12 steps) lat", lat)
-        let sdf = pipe.gridSDF(latents: lat, resolution: 32)
-        let m = MarchingCubes.extract(grid: sdf, level: 0.0)
-        stats("Stock 2.1 (12 steps) sdf32 (verts=\(m.vertices.count) faces=\(m.faces.count))", sdf)
+        let t0 = Date()
+        let gen = try ShapeGenerator(weightsURL: weights, adapterURL: adapter, quantize: quant)
+        let t1 = Date()
+        let mesh = try XCTUnwrap(gen.generate(image: cg, seed: 42, resolution: 256))
+        print("SMD q\(quant) load=\(Int(t1.timeIntervalSince(t0)))s gen=\(Int(Date().timeIntervalSince(t1)))s "
+              + "verts=\(mesh.vertices.count) faces=\(mesh.faces.count)")
+        if let out = env["SMD_DIAG_OUT"] { try GLB.write(mesh, to: URL(fileURLWithPath: out)) }
+        XCTAssertGreaterThan(mesh.faces.count, 10_000)
     }
 }

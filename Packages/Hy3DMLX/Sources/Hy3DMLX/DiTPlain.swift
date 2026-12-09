@@ -77,19 +77,34 @@ public struct DiTPlain {
         return lin(hiddenT, "t_embedder.mlp.2").expandedDimensions(axis: 1)   // [B,1,H]
     }
 
-    private func headsOf(_ t: MLXArray) -> MLXArray {
-        t.reshaped([t.dim(0), t.dim(1), heads, -1]).transposed(0, 2, 1, 3)
-    }
-
     private func selfAttn(_ x: MLXArray, _ p: String) -> MLXArray {
         let B = x.dim(0), N = x.dim(1)
-        var q = headsOf(lin(x, "\(p).to_q"))
-        var k = headsOf(lin(x, "\(p).to_k"))
-        let v = headsOf(lin(x, "\(p).to_v"))
-        q = Layers.rmsNorm(q, g("\(p).q_norm.weight"))
-        k = Layers.rmsNorm(k, g("\(p).k_norm.weight"))
+        let (rawQ, rawK, v) = Self.splitHeads([lin(x, "\(p).to_q"), lin(x, "\(p).to_k"), lin(x, "\(p).to_v")],
+                                              heads: heads, mixed: Self.mixedHeadSplit)
+        let q = Layers.rmsNorm(rawQ, g("\(p).q_norm.weight"))
+        let k = Layers.rmsNorm(rawK, g("\(p).k_norm.weight"))
         let o = Layers.sdpa(q, k, v).transposed(0, 2, 1, 3).reshaped([B, N, -1])
         return lin(o, "\(p).out_proj")
+    }
+
+    /// Hunyuan 2.1 `Attention` / `CrossAttention` concatenate the projections and view the
+    /// result as [.., heads, parts*headDim] before splitting, so head h reads its q/k/v from
+    /// `cat(q,k,v)[h*parts*d ..< (h+1)*parts*d]`, not from the standard per-projection slice.
+    /// The shipped weights are trained with that layout; the standard split scrambles every head.
+    nonisolated(unsafe) static var mixedHeadSplit = true
+
+    /// parts: [B,L,C] each -> per-part [B,H,L,d].
+    static func splitHeads(_ parts: [MLXArray], heads: Int, mixed: Bool) -> (MLXArray, MLXArray, MLXArray) {
+        let B = parts[0].dim(0), L = parts[0].dim(1)
+        let out: [MLXArray]
+        if mixed {
+            let cat = concatenated(parts, axis: -1).reshaped([B, L, heads, -1])
+            out = split(cat, parts: parts.count, axis: -1)
+        } else {
+            out = parts.map { $0.reshaped([B, L, heads, -1]) }
+        }
+        let t = out.map { $0.transposed(0, 2, 1, 3) }
+        return (t[0], t[1], t.count > 2 ? t[2] : t[1])
     }
 
     /// Precompute per-block cross-attention `(K, V)` from the static image conditioning `cond`
@@ -100,8 +115,8 @@ public struct DiTPlain {
         out.reserveCapacity(depth)
         for i in 0 ..< depth {
             let p = "blocks.\(i).attn2"
-            var k = lin(cond, "\(p).to_k").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
-            let v = lin(cond, "\(p).to_v").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
+            var (k, v, _) = Self.splitHeads([lin(cond, "\(p).to_k"), lin(cond, "\(p).to_v")],
+                                            heads: heads, mixed: Self.mixedHeadSplit)
             k = Layers.rmsNorm(k, g("\(p).k_norm.weight"))
             out.append((k, v))
         }
@@ -119,12 +134,10 @@ public struct DiTPlain {
             k = cachedKV.k
             v = cachedKV.v
         } else {
-            let M = y.dim(1)
-            k = Layers.rmsNorm(
-                lin(y, "\(p).to_k").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3),
-                g("\(p).k_norm.weight")
-            )
-            v = lin(y, "\(p).to_v").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
+            let (rawK, rawV, _) = Self.splitHeads([lin(y, "\(p).to_k"), lin(y, "\(p).to_v")],
+                                                  heads: heads, mixed: Self.mixedHeadSplit)
+            k = Layers.rmsNorm(rawK, g("\(p).k_norm.weight"))
+            v = rawV
         }
         let o = Layers.sdpa(q, k, v).transposed(0, 2, 1, 3).reshaped([B, N, -1])
         return lin(o, "\(p).out_proj")

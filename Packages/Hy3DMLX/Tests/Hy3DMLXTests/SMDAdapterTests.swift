@@ -91,4 +91,36 @@ final class SMDAdapterTests: XCTestCase {
             XCTAssertTrue(mesh.vertices.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
         }
     }
+
+    /// Hunyuan 2.1 views cat(q, k, v) as [.., heads, 3 * d] before splitting, so with
+    /// C = 4, heads = 2 head 0 reads q[0..<4] as (q,k)-halves: q0 = q[0..<2], k0 = q[2..<4].
+    func testMixedHeadSplitMatchesHunyuanLayout() {
+        Device.withDefaultDevice(.cpu) {
+            let q = MLXArray((0 ..< 4).map(Float.init), [1, 1, 4])
+            let k = MLXArray((10 ..< 14).map(Float.init), [1, 1, 4])
+            let v = MLXArray((20 ..< 24).map(Float.init), [1, 1, 4])
+            let (mq, mk, mv) = DiTPlain.splitHeads([q, k, v], heads: 2, mixed: true)
+            XCTAssertEqual(mq.reshaped([-1]).asArray(Float.self), [0, 1, 12, 13])
+            XCTAssertEqual(mk.reshaped([-1]).asArray(Float.self), [2, 3, 20, 21])
+            XCTAssertEqual(mv.reshaped([-1]).asArray(Float.self), [10, 11, 22, 23])
+            let (sq, _, _) = DiTPlain.splitHeads([q, k, v], heads: 2, mixed: false)
+            XCTAssertEqual(sq.reshaped([-1]).asArray(Float.self), [0, 1, 2, 3])
+        }
+    }
+
+    /// FlashVDM selection keeps the keys queries actually attend to: with 10 of 30 keys dominant,
+    /// attending over the kept third matches full attention.
+    func testFlashVDMSelectionMatchesFullAttentionOnDominantKeys() {
+        Device.withDefaultDevice(.cpu) {
+            let d = 8
+            let q = MLXRandom.normal([1, 1, 1000, d], key: MLXRandom.key(1)) * 0.1 + 1
+            let hot = MLXArray.ones([1, 1, 10, d]) * 3
+            let cold = MLXArray.ones([1, 1, 20, d]) * -3
+            let k = concatenated([cold[0..., 0..., ..<10], hot, cold[0..., 0..., 10...]], axis: 2)
+            let v = MLXRandom.normal([1, 1, 30, d], key: MLXRandom.key(2))
+            let full = Layers.sdpa(q, k, v)
+            let picked = VAE.flashVDMAttention(q, k, v)
+            XCTAssertLessThan(abs(full - picked).max().item(Float.self), 1e-3)
+        }
+    }
 }

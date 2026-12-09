@@ -44,19 +44,6 @@ public struct VAE {
         return lin(o, "\(p).c_proj")
     }
 
-    // cross-attention: q from x, k/v from data (fused c_kv), qk_norm, sdpa
-    private func crossAttn(_ x: MLXArray, _ data: MLXArray, _ p: String) -> MLXArray {
-        let B = x.dim(0), nCtx = x.dim(1), nData = data.dim(1)
-        let qf = lin(x, "\(p).c_q").reshaped([B, nCtx, heads, -1])
-        let kv = lin(data, "\(p).c_kv").reshaped([B, nData, heads, -1])  // [B,nData,H,2*hd]
-        let kvp = split(kv, parts: 2, axis: -1)
-        var q = qkNorm(qf, "\(p).attention.q_norm").transposed(0, 2, 1, 3)
-        var k = qkNorm(kvp[0], "\(p).attention.k_norm").transposed(0, 2, 1, 3)
-        let v = kvp[1].transposed(0, 2, 1, 3)
-        let o = Layers.sdpa(q, k, v).transposed(0, 2, 1, 3).reshaped([B, nCtx, -1])
-        return lin(o, "\(p).c_proj")
-    }
-
     /// latents [B,512,64] (already divided by scale_factor) -> kv [B,512,width]
     public func decode(_ latents: MLXArray) -> MLXArray {
         var x = lin(latents, "post_kl")
@@ -74,14 +61,55 @@ public struct VAE {
         return concatenated([x, sin(embed), cos(embed)], axis: -1)  // [B,P,51]
     }
 
+    /// Latent-side K/V of the geo-decoder cross-attention. Constant for a whole SDF decode,
+    /// so callers compute it once instead of once per query chunk.
+    public struct GeoContext { let k: MLXArray; let v: MLXArray }
+
+    public func geoContext(_ kv: MLXArray) -> GeoContext {
+        let cp = "geo_decoder.cross_attn_decoder"
+        let data = ln(kv.asType(g("\(cp).ln_2.weight").dtype), "\(cp).ln_2")
+        let B = data.dim(0), nData = data.dim(1)
+        let kvp = split(lin(data, "\(cp).attn.c_kv").reshaped([B, nData, heads, -1]), parts: 2, axis: -1)
+        let k = qkNorm(kvp[0], "\(cp).attn.attention.k_norm").transposed(0, 2, 1, 3)
+        return GeoContext(k: k, v: kvp[1].transposed(0, 2, 1, 3))
+    }
+
     /// geo_decoder: query points [B,P,3] + kv latents -> SDF logits [B,P,1]
     public func geoDecoder(_ queries: MLXArray, _ kv: MLXArray) -> MLXArray {
+        geoDecoder(queries, context: geoContext(kv))
+    }
+
+    /// Runs in the weights' dtype (fp16, as the reference does): fp32 query features would
+    /// promote every matmul and attention of the decode to fp32.
+    public func geoDecoder(_ queries: MLXArray, context: GeoContext) -> MLXArray {
         let pre = "geo_decoder"
-        var qe = lin(fourier(queries), "\(pre).query_proj")
+        let dt = g("\(pre).query_proj.weight").dtype
+        var qe = lin(fourier(queries).asType(dt), "\(pre).query_proj")
         let cp = "\(pre).cross_attn_decoder"
-        qe = qe + crossAttn(ln(qe, "\(cp).ln_1"), ln(kv, "\(cp).ln_2"), "\(cp).attn")
+        let x = ln(qe, "\(cp).ln_1")
+        let B = x.dim(0), nCtx = x.dim(1)
+        let q = qkNorm(lin(x, "\(cp).attn.c_q").reshaped([B, nCtx, heads, -1]), "\(cp).attn.attention.q_norm")
+            .transposed(0, 2, 1, 3)
+        let o = Self.flashVDMAttention(q, context.k, context.v).transposed(0, 2, 1, 3).reshaped([B, nCtx, -1])
+        qe = qe + lin(o, "\(cp).attn.c_proj")
         qe = qe + mlp(ln(qe, "\(cp).ln_3"), "\(cp).mlp")
         qe = ln(qe, "\(pre).ln_post", 1e-5)   // CRITICAL: torch-default eps
         return lin(qe, "\(pre).output_proj")
+    }
+
+    /// FlashVDM adaptive KV selection (Hunyuan3D FlashVDMTopMCrossAttentionProcessor): a chunk of
+    /// spatially-close queries only needs the latent tokens it attends to most. Score every 100th
+    /// query against all keys, keep the top third per head, attend over those. 0 = full attention.
+    nonisolated(unsafe) public static var flashVDMKeepFraction: Float = 1.0 / 3
+
+    static func flashVDMAttention(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray) -> MLXArray {
+        let nk = k.dim(2), keep = Int(Float(nk) * flashVDMKeepFraction)
+        guard keep > 0, keep < nk, q.dim(2) >= 1000 else { return Layers.sdpa(q, k, v) }
+        let probe = q[0..., 0..., .stride(by: 100), 0...]                       // [B,H,P/100,d]
+        let sim = matmul(probe, k.transposed(0, 1, 3, 2)).mean(axis: 2)          // [B,H,Nk]
+        let idx = argPartition(-sim, kth: keep - 1, axis: -1)[0..., 0..., ..<keep]
+        let gather = idx.expandedDimensions(axis: -1)                            // [B,H,keep,1]
+        let k0 = takeAlong(k, gather, axis: 2), v0 = takeAlong(v, gather, axis: 2)
+        return Layers.sdpa(q, k0, v0)
     }
 }

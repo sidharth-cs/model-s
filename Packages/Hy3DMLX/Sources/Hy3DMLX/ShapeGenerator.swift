@@ -139,7 +139,8 @@ public final class ShapeGenerator {
         bundle.reserveCapacity(dw.count + nw.count)
         for (k, v) in dw { bundle["model.\(k)"] = v }
         for (k, v) in nw { bundle["dino.\(k)"] = v }
-        let tmp = url.appendingPathExtension("tmp")
+        // MLX picks the format from the extension, so the temp file must end in .safetensors.
+        let tmp = url.deletingPathExtension().appendingPathExtension("tmp.safetensors")
         try? FileManager.default.removeItem(at: tmp)
         do {
             try save(arrays: bundle, url: tmp)

@@ -86,7 +86,7 @@ struct ModelSettingsPopover: View {
     private func extraViewsRow(_ p: Project) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Extra views").fontWeight(.semibold)
+                Text("Extra views (experimental)").fontWeight(.semibold)
                 Spacer()
                 if !p.extraImageNames.isEmpty {
                     Text("\(p.extraImageNames.count) added")
@@ -99,7 +99,7 @@ struct ModelSettingsPopover: View {
                 Button("Add…") { pickExtraViews() }
                     .font(.caption)
             }
-            Text("Optional side/back photos for multi-view 3D conditioning")
+            Text("Side/back photos. Hunyuan 2.1 was trained on one view, so extras can hurt — compare first")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }

@@ -175,8 +175,8 @@ enum QualityPreset: String, CaseIterable, Identifiable {
         case .fastest:  return 192
         case .fast:     return 256
         case .balanced: return 256
-        case .high:     return 320
-        case .max:      return 384
+        case .high:     return 384
+        case .max:      return 512
         }
     }
 

@@ -8,9 +8,15 @@ final class PaintStep: @unchecked Sendable {
     init(_ call: @escaping (MLXArray, MLXArray) -> MLXArray) { self.call = call }
 }
 
+/// Paint math dtype. bf16 and fp16 (both tried for speed; fp16 was 1.5x faster) wreck the 2.1 PBR
+/// views — noisy, off-colour, mis-oriented output against the same mesh/image that fp32 paints
+/// cleanly — so stay fp32 (still NAX-accelerated via TF32). Some UNet op overflows at 16 bits;
+/// bisect per module to recover fp16.
+public let paintComputeDType: DType = .float32
+
 /// Weight loading from the original torch safetensors (NCHW conv → NHWC transpose + substring renames).
 public enum Weights {
-    public static func loadTorch(_ path: String, dtype: DType = .bfloat16,
+    public static func loadTorch(_ path: String, dtype: DType = paintComputeDType,
                                  renames: [(String, String)] = []) throws -> [String: MLXArray] {
         let sd = try loadArrays(url: URL(fileURLWithPath: path))
         var out = [String: MLXArray]()
@@ -38,7 +44,7 @@ public enum Weights {
 
     /// Load a torch safetensors bundle. At 4 or 8 bits, reuse a packed sibling
     /// written by an earlier run; otherwise quantize linears and write that sibling.
-    public static func loadForPaint(_ path: String, bits: Int, dtype: DType = .bfloat16,
+    public static func loadForPaint(_ path: String, bits: Int, dtype: DType = paintComputeDType,
                                     renames: [(String, String)] = []) throws -> [String: MLXArray] {
         if bits == 4 || bits == 8 {
             let qpath = PaintQuant.quantizedSibling(fp16Path: path, bits: bits)
@@ -143,7 +149,7 @@ public final class PaintPipeline {
         var sr: RealESRGAN? = nil
         if superRes,
            let arrs = try? loadArrays(url: URL(fileURLWithPath: "\(weightsRoot)/realesrgan/rrdbnet_mlx.safetensors")) {
-            sr = RealESRGAN(W(arrs.mapValues { $0.asType(.bfloat16) }))
+            sr = RealESRGAN(W(arrs.mapValues { $0.asType(paintComputeDType) }))
         }
         let r = (vae, wrap, sr, mainW.a("learned_text_clip_gen"))
         rgb = r
@@ -164,7 +170,7 @@ public final class PaintPipeline {
         var sr: RealESRGAN? = nil
         if superRes,
            let arrs = try? loadArrays(url: URL(fileURLWithPath: "\(weightsRoot)/realesrgan/rrdbnet_mlx.safetensors")) {
-            sr = RealESRGAN(W(arrs.mapValues { $0.asType(.bfloat16) }))
+            sr = RealESRGAN(W(arrs.mapValues { $0.asType(paintComputeDType) }))
         }
         let r = (vae, wrap, dino, sr)
         pbr = r
@@ -213,7 +219,7 @@ public final class PaintPipeline {
         let rgbElevs = cardinalElevs, rgbAzims = cardinalAzims, rgbVW = cardinalVW
         let ctrl = zip(rgbElevs, rgbAzims).map { R.renderControl($0.0, $0.1, res) }
         let normals = ctrl.map { $0.0 }, positions = ctrl.map { $0.1 }
-        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(.bfloat16)) * sf }
+        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(paintComputeDType)) * sf }
         let normalLat = enc(normals).expandedDimensions(axis: 0)
         let positionLat = enc(positions).expandedDimensions(axis: 0)
         let refLat = enc([prepRGB(imagePath, res)]).expandedDimensions(axis: 0)   // [1,1,h,w,4]
@@ -228,11 +234,11 @@ public final class PaintPipeline {
         let neg = zeros(gen.shape, dtype: gen.dtype)
         let camGen = (0..<N).map { Int32($0) }
         let condStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(.bfloat16), tArr, text: gen, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(paintComputeDType), tArr, text: gen, normalLat: normalLat, positionLat: positionLat,
                          camGen: camGen, ced: ced, mvaScale: 1, refScale: 1).asType(.float32)
         }
         let uncondStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(.bfloat16), tArr, text: neg, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(paintComputeDType), tArr, text: neg, normalLat: normalLat, positionLat: positionLat,
                          camGen: camGen, ced: nil, mvaScale: 1, refScale: 0).asType(.float32)
         }
         let predictCond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
@@ -249,7 +255,7 @@ public final class PaintPipeline {
             latents = sched.step(vu + guidance * (vc - vu), t, latents); eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {
-                let prev = clip((vae.decode((latents[0] / sf).asType(.bfloat16)).asType(.float32) + 1) / 2, min: 0, max: 1)   // [N,H,W,3]
+                let prev = clip((vae.decode((latents[0] / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)   // [N,H,W,3]
                 let grid = concatenated((0..<N).map { prev[$0] }, axis: 1)
                 if let d = pngData(grid) { onViews(d) }
             }
@@ -258,11 +264,11 @@ public final class PaintPipeline {
         if isCancelled() { return nil }
 
         onProgress?("Decoding views", 0.8)
-        let dd = clip((vae.decode((latents[0] / sf).asType(.bfloat16)).asType(.float32) + 1) / 2, min: 0, max: 1)       // [N,H,W,3]
+        let dd = clip((vae.decode((latents[0] / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)       // [N,H,W,3]
         var views = (0..<N).map { dd[$0] }
         if let sr = srModel {
             onProgress?("Super-resolving", 0.88)
-            views = views.map { clip(sr($0.asType(.bfloat16).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }; eval(views[0])
+            views = views.map { clip(sr($0.asType(paintComputeDType).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }; eval(views[0])
         }
         if isCancelled() { return nil }
 
@@ -302,11 +308,11 @@ public final class PaintPipeline {
         onProgress?("Rendering control maps", 0.1)
         let ctrl = zip(elevs, azims).map { R.renderControl($0.0, $0.1, res) }
         let normals = ctrl.map { $0.0 }, positions = ctrl.map { $0.1 }
-        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(.bfloat16)) * sf }
+        func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(paintComputeDType)) * sf }
         let normalLat = enc(normals).expandedDimensions(axis: 0)               // [1,N,h,w,4]
         let positionLat = enc(positions).expandedDimensions(axis: 0)
         let refLat = enc([prepRGB(imagePath, res)]).expandedDimensions(axis: 0) // [1,1,h,w,4]
-        let di = imagenetNorm(prepRGB(imagePath, 518)).expandedDimensions(axis: 0).asType(.bfloat16)
+        let di = imagenetNorm(prepRGB(imagePath, 518)).expandedDimensions(axis: 0).asType(paintComputeDType)
         let dinoHS = dino(di)                                                   // [1,1370,1536]
         let posmap = stacked(positions).expandedDimensions(axis: 0)            // [1,N,res,res,3]
         let N = elevs.count, h = res / 8
@@ -320,12 +326,15 @@ public final class PaintPipeline {
         let (ced, dinoTok, rope) = wrap.prepare(refLat: refLat, dinoHidden: dinoHS, posmap: posmap, H: h, nGen: N)
         let dinoZero = zeros(dinoTok.shape, dtype: dinoTok.dtype)
         let nb = 1 * 2 * N
+        // Reference hunyuanpaintpbr CFG scales guidance per view by azimuth (front 1, sides/back 2).
+        let viewScale = MLXArray(azims.map { Self.perViewGuidance ? Self.camGuidanceScale($0) : 1 })
+            .reshaped([1, 1, N, 1, 1, 1])
         let condStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(.bfloat16), tArr, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(paintComputeDType), tArr, normalLat: normalLat, positionLat: positionLat,
                          ced: ced, dino: dinoTok, rope: rope, mvaScale: 1, refScale: 1).asType(.float32)
         }
         let uncondStep = PaintStep { sample, tArr in
-            wrap.predict(sample.asType(.bfloat16), tArr, normalLat: normalLat, positionLat: positionLat,
+            wrap.predict(sample.asType(paintComputeDType), tArr, normalLat: normalLat, positionLat: positionLat,
                          ced: nil, dino: dinoZero, rope: rope, mvaScale: 1, refScale: 0).asType(.float32)
         }
         let predictCond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
@@ -339,10 +348,10 @@ public final class PaintPipeline {
             let tArr = MLXArray(Array(repeating: Float(t), count: nb))
             let vc = predictCond(latents, tArr)
             let vu = predictUncond(latents, tArr)
-            latents = sched.step(vu + guidance * (vc - vu), t, latents); eval(latents)
+            latents = sched.step(vu + guidance * viewScale * (vc - vu), t, latents); eval(latents)
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
             if let onViews, i % 3 == 2 || i == steps - 1 {
-                let prev = clip((vae.decode((latents[0, 0] / sf).asType(.bfloat16)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
+                let prev = clip((vae.decode((latents[0, 0] / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
                 let grid = concatenated((0..<N).map { prev[$0] }, axis: 1)
                 if let d = pngData(grid) { onViews(d) }
             }
@@ -352,14 +361,14 @@ public final class PaintPipeline {
 
         onProgress?("Decoding views", 0.8)
         func decode(_ lat: MLXArray) -> [MLXArray] {
-            let d = clip((vae.decode((lat / sf).asType(.bfloat16)).asType(.float32) + 1) / 2, min: 0, max: 1)        // [N,H,W,3]
+            let d = clip((vae.decode((lat / sf).asType(paintComputeDType)).asType(.float32) + 1) / 2, min: 0, max: 1)        // [N,H,W,3]
             return (0..<N).map { d[$0] }
         }
         var alb = decode(latents[0, 0]), mr = decode(latents[0, 1])
         if let p = debugPathPrefix { saveRGB(concatenated(alb, axis: 1), "\(p).views.png") }  // debug: albedo views grid
         if let sr = srModel {
             onProgress?("Super-resolving", 0.88)
-            func up(_ v: MLXArray) -> MLXArray { clip(sr(v.asType(.bfloat16).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }
+            func up(_ v: MLXArray) -> MLXArray { clip(sr(v.asType(paintComputeDType).expandedDimensions(axis: 0))[0].asType(.float32), min: 0, max: 1) }
             alb = alb.map(up); mr = mr.map(up)
             eval(alb[0])
         }
@@ -380,5 +389,14 @@ public final class PaintPipeline {
         onProgress?("Done", 1.0)
         return PBRPaintResult(vertices: V, faces: uw.indices, uvs: uvOut,
                               albedoPNG: albedoPNG, metallicRoughnessPNG: mrPNG)
+    }
+
+    nonisolated(unsafe) public static var perViewGuidance = true
+
+    /// `cam_mapping` from hy3dpaint/hunyuanpaintpbr/pipeline.py.
+    static func camGuidanceScale(_ azim: Float) -> Float {
+        if azim >= 0 && azim < 90 { return azim / 90 + 1 }
+        if azim >= 90 && azim < 330 { return 2 }
+        return -azim / 90 + 5
     }
 }

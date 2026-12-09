@@ -62,12 +62,12 @@ struct PaintSettingsPopover: View {
     @ViewBuilder
     private func delightAndObliqueRows(_ p: Project) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle("Delight reference image", isOn: delightBinding).toggleStyle(.switch)
-            Text("Removes baked-in shadows/glare for cleaner PBR relighting")
+            Toggle("Delight reference image (experimental)", isOn: delightBinding).toggleStyle(.switch)
+            Text("Heuristic shadow/glare flattening. 2.1 PBR already separates lighting — compare before keeping")
                 .font(.caption2).foregroundStyle(.tertiary)
             if p.paintModel == .large {
-                Toggle("8-view oblique coverage", isOn: obliqueBinding).toggleStyle(.switch)
-                Text("Adds ±30° elevation angles for undersides and sloped surfaces")
+                Toggle("8-view oblique coverage (experimental)", isOn: obliqueBinding).toggleStyle(.switch)
+                Text("Adds ±30° views for undersides. The paint model was trained on 6 views — compare before keeping")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
         }

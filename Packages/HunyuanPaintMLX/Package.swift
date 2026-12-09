@@ -25,5 +25,9 @@ let package = Package(
                 .product(name: "MLXFast", package: "mlx-swift"),
             ]
         ),
+        .testTarget(
+            name: "HunyuanPaintMLXTests",
+            dependencies: ["HunyuanPaintMLX", .product(name: "MLX", package: "mlx-swift")]
+        ),
     ]
 )

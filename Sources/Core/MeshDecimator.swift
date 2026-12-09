@@ -118,7 +118,8 @@ enum MeshDecimator {
     /// Laplacian passes) to remove Marching Cubes voxel stair-stepping without shrinking
     /// thin features. Deterministic and boundary-safe.
     static func taubinSmooth(positions: [SIMD3<Float>], faces: [SIMD3<UInt32>],
-                             iterations: Int = 2, lambda: Float = 0.5, mu: Float = -0.53) -> [SIMD3<Float>] {
+                             iterations: Int = 2, lambda: Float = 0.5, mu: Float = -0.53,
+                             featureAngle: Float = 60) -> [SIMD3<Float>] {
         let n = positions.count
         guard n > 3, !faces.isEmpty, iterations > 0 else { return positions }
 
@@ -144,6 +145,29 @@ enum MeshDecimator {
         for (key, count) in edgeCounts where count == 1 {
             isBoundary[Int(key >> 32)] = true
             isBoundary[Int(key & 0xFFFF_FFFF)] = true
+        }
+
+        // Pin crease/corner vertices: any incident face normal more than featureAngle/2 off the
+        // vertex's average normal (a >= featureAngle crease) keeps hard edges like bolts and rims
+        // crisp while marching-cubes stair-steps on smooth regions still relax.
+        var faceN = [SIMD3<Float>](repeating: .zero, count: faces.count)
+        var avgN = [SIMD3<Float>](repeating: .zero, count: n)
+        for (fi, f) in faces.enumerated() {
+            let a = Int(f.x), b = Int(f.y), c = Int(f.z)
+            guard a < n, b < n, c < n else { continue }
+            let fn = simd_cross(positions[b] - positions[a], positions[c] - positions[a])
+            faceN[fi] = fn
+            avgN[a] += fn; avgN[b] += fn; avgN[c] += fn
+        }
+        let creaseCos = cos(featureAngle * .pi / 360)
+        for (fi, f) in faces.enumerated() {
+            let len = simd_length(faceN[fi])
+            guard len > 1e-12 else { continue }
+            let fn = faceN[fi] / len
+            for v in [Int(f.x), Int(f.y), Int(f.z)] where v < n && !isBoundary[v] {
+                let al = simd_length(avgN[v])
+                if al > 1e-12 && simd_dot(fn, avgN[v] / al) < creaseCos { isBoundary[v] = true }
+            }
         }
 
         var cur = positions

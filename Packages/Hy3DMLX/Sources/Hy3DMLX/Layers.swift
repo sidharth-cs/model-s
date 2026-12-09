@@ -20,25 +20,16 @@ public enum Layers {
         return y
     }
 
-    /// fp32-internal LayerNorm; population variance (matches torch). affine via w/b.
+    /// LayerNorm, population variance (matches torch). Fused MLXFast kernel: accumulates in
+    /// fp32 internally, ~5x faster than the hand-written op chain at DiT sizes.
     public static func layerNorm(_ x: MLXArray, _ w: MLXArray? = nil, _ b: MLXArray? = nil,
                                  eps: Float = 1e-6) -> MLXArray {
-        let dt = x.dtype
-        let xf = x.asType(.float32)
-        let mu = xf.mean(axis: -1, keepDims: true)
-        let d = xf - mu
-        let v = (d * d).mean(axis: -1, keepDims: true)
-        var y = d * rsqrt(v + eps)
-        if let w { y = y * w.asType(.float32) + b!.asType(.float32) }
-        return y.asType(dt)
+        MLXFast.layerNorm(x, weight: w?.asType(x.dtype), bias: b?.asType(x.dtype), eps: eps)
     }
 
-    /// torch RMSNorm: scale applied after cast-back (hunyuan3ddit.py).
+    /// RMSNorm (fused MLXFast kernel, fp32 accumulation).
     public static func rmsNorm(_ x: MLXArray, _ scale: MLXArray, eps: Float = 1e-6) -> MLXArray {
-        let dt = x.dtype
-        let xf = x.asType(.float32)
-        let r = rsqrt((xf * xf).mean(axis: -1, keepDims: true) + eps)
-        return (xf * r).asType(dt) * scale
+        MLXFast.rmsNorm(x, weight: scale.asType(x.dtype), eps: eps)
     }
 
     /// torch nn.GELU(approximate="tanh") — DiT MLPs.
@@ -49,7 +40,10 @@ public enum Layers {
     }
 
     /// torch nn.GELU() exact (erf) — VAE MLPs.
-    public static func geluErf(_ x: MLXArray) -> MLXArray {
+    public static func geluErf(_ x: MLXArray) -> MLXArray { geluErfFused(x) }
+
+    /// One fused kernel instead of ~6 full-size passes; still fp32 inside like torch.
+    nonisolated(unsafe) private static let geluErfFused: (MLXArray) -> MLXArray = compile(shapeless: true) { x in
         let xf = x.asType(.float32)
         return (xf * 0.5 * (1.0 + erf(xf / Float(2.0).squareRoot()))).asType(x.dtype)
     }
