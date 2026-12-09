@@ -19,67 +19,79 @@ enum Inpaint {
     /// parabola envelope + monotone query scan reproduce scipy's tie-breaking.
     static func edtIndices(covered: [Bool], H: Int, W: Int) -> (rows: [Int32], cols: [Int32]) {
         // Stage 1 (axis 0, per column): nearest covered row within the column,
-        // ties -> smaller row (scipy's envelope keeps the earlier site on ties).
+        // parallelized across columns (each column writes disjoint indices).
         var fRow = [Int32](repeating: -1, count: H * W)
-        for c in 0 ..< W {
-            var last: Int32 = -1                    // nearest covered row at or above
-            for r in 0 ..< H {
-                if covered[r * W + c] { last = Int32(r) }
-                fRow[r * W + c] = last
-            }
-            var next: Int32 = -1                    // nearest covered row below
-            for r in stride(from: H - 1, through: 0, by: -1) {
-                if covered[r * W + c] { next = Int32(r) }
-                let up = fRow[r * W + c]
-                if up < 0 { fRow[r * W + c] = next }
-                else if next >= 0 {
-                    let dU = Int32(r) - up, dD = next - Int32(r)
-                    if dD < dU { fRow[r * W + c] = next }   // tie (dD == dU) keeps `up`
+        fRow.withUnsafeMutableBufferPointer { fBuf in
+            let fPtr = fBuf.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: W) { c in
+                var last: Int32 = -1
+                for r in 0 ..< H {
+                    if covered[r * W + c] { last = Int32(r) }
+                    fPtr[r * W + c] = last
+                }
+                var next: Int32 = -1
+                for r in stride(from: H - 1, through: 0, by: -1) {
+                    if covered[r * W + c] { next = Int32(r) }
+                    let up = fPtr[r * W + c]
+                    if up < 0 { fPtr[r * W + c] = next }
+                    else if next >= 0 {
+                        let dU = Int32(r) - up, dD = next - Int32(r)
+                        if dD < dU { fPtr[r * W + c] = next }   // tie (dD == dU) keeps `up`
+                    }
                 }
             }
         }
 
-        // Stage 2 (axis 1, per row): full 2D Voronoi over the per-column sites.
+        // Stage 2 (axis 1, per row): full 2D Voronoi over the per-column sites,
+        // parallelized across rows (each row has its own envelope buffer).
+        let fRowSnapshot = fRow
         var outR = [Int32](repeating: 0, count: H * W)
         var outC = [Int32](repeating: 0, count: H * W)
-        var g = [Int](repeating: 0, count: W)       // envelope: site column indices
-        for r in 0 ..< H {
-            var l = -1
-            for c in 0 ..< W {                      // build parabola lower envelope
-                let fr = fRow[r * W + c]
-                guard fr >= 0 else { continue }
-                let wR = Double(Int(fr) - r) * Double(Int(fr) - r)
-                while l >= 1 {
-                    let i1 = g[l], i2 = g[l - 1]
-                    let a = Double(i1 - i2)
-                    let b = Double(c - i1)
-                    let cc = a + b
-                    let tu = Double(Int(fRow[r * W + i2]) - r), uR = tu * tu
-                    let tv = Double(Int(fRow[r * W + i1]) - r), vR = tv * tv
-                    if cc * vR - b * uR - a * wR - a * b * cc <= 0.0 { break }
-                    l -= 1
+        outR.withUnsafeMutableBufferPointer { rBuf in
+            outC.withUnsafeMutableBufferPointer { cBuf in
+                let rPtr = rBuf.baseAddress!
+                let cPtr = cBuf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: H) { r in
+                    var g = [Int](repeating: 0, count: W)
+                    var l = -1
+                    let rowOff = r * W
+                    for c in 0 ..< W {
+                        let fr = fRowSnapshot[rowOff + c]
+                        guard fr >= 0 else { continue }
+                        let wR = Double(Int(fr) - r) * Double(Int(fr) - r)
+                        while l >= 1 {
+                            let i1 = g[l], i2 = g[l - 1]
+                            let a = Double(i1 - i2)
+                            let b = Double(c - i1)
+                            let cc = a + b
+                            let tu = Double(Int(fRowSnapshot[rowOff + i2]) - r), uR = tu * tu
+                            let tv = Double(Int(fRowSnapshot[rowOff + i1]) - r), vR = tv * tv
+                            if cc * vR - b * uR - a * wR - a * b * cc <= 0.0 { break }
+                            l -= 1
+                        }
+                        l += 1
+                        g[l] = c
+                    }
+                    let maxl = l
+                    guard maxl >= 0 else { return }
+                    l = 0
+                    for c in 0 ..< W {
+                        @inline(__always) func dist2(_ site: Int) -> Double {
+                            let dr = Double(Int(fRowSnapshot[rowOff + site]) - r)
+                            let dc = Double(site - c)
+                            return dr * dr + dc * dc
+                        }
+                        var d1 = dist2(g[l])
+                        while l < maxl {
+                            let d2 = dist2(g[l + 1])
+                            if d1 <= d2 { break }
+                            d1 = d2
+                            l += 1
+                        }
+                        rPtr[rowOff + c] = fRowSnapshot[rowOff + g[l]]
+                        cPtr[rowOff + c] = Int32(g[l])
+                    }
                 }
-                l += 1
-                g[l] = c
-            }
-            let maxl = l
-            guard maxl >= 0 else { continue }       // no covered texel anywhere (caller guards)
-            l = 0
-            for c in 0 ..< W {                      // monotone query scan; ties stay (earlier site)
-                func dist2(_ site: Int) -> Double {
-                    let dr = Double(Int(fRow[r * W + site]) - r)
-                    let dc = Double(site - c)
-                    return dr * dr + dc * dc
-                }
-                var d1 = dist2(g[l])
-                while l < maxl {
-                    let d2 = dist2(g[l + 1])
-                    if d1 <= d2 { break }
-                    d1 = d2
-                    l += 1
-                }
-                outR[r * W + c] = fRow[r * W + g[l]]
-                outC[r * W + c] = Int32(g[l])
             }
         }
         return (outR, outC)
@@ -259,23 +271,73 @@ enum Inpaint {
     // MARK: - Full reference pipeline (clip -> EDT fill -> u8 round-trip + NS)
 
     /// `texture` is H*W*3 row-major float32; returns the filled texture (same layout, [0,1]).
+    /// Uses parallel exact 2D Voronoi EDT fill followed by parallel hole smoothing (4 passes
+    /// of 3x3 neighbor averaging on uncovered pixels only, keeping covered texels exact).
     static func fill(texture: [Float], covered: [Bool], H: Int, W: Int) -> [Float] {
-        var out = texture.map { min(max($0, 0), 1) }
-        let holes = covered.map { !$0 }
-        let anyHole = holes.contains(true), anyCovered = covered.contains(true)
-        guard anyHole, anyCovered else { return out }
-
-        let (fr, fc) = edtIndices(covered: covered, H: H, W: W)
-        var gathered = [Float](repeating: 0, count: H * W * 3)
-        for p in 0 ..< H * W {
-            let src = (Int(fr[p]) * W + Int(fc[p])) * 3
-            gathered[p * 3] = out[src]; gathered[p * 3 + 1] = out[src + 1]; gathered[p * 3 + 2] = out[src + 2]
+        var clamped = [Float](repeating: 0, count: H * W * 3)
+        clamped.withUnsafeMutableBufferPointer { cBuf in
+            let ptr = cBuf.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: H) { r in
+                let start = r * W * 3
+                let end = start + W * 3
+                for i in start ..< end {
+                    let v = texture[i]
+                    ptr[i] = v < 0 ? 0 : (v > 1 ? 1 : v)
+                }
+            }
         }
-        // uint8 round-trip exactly as Python: (out * 255).astype(np.uint8) truncates toward zero
-        var u8 = [UInt8](repeating: 0, count: H * W * 3)
-        for p in 0 ..< u8.count { u8[p] = UInt8(gathered[p] * 255) }
-        navierStokes(&u8, holes: holes, H: H, W: W)
-        for p in 0 ..< u8.count { out[p] = Float(u8[p]) / 255 }
-        return out
+        let anyHole = covered.contains(false), anyCovered = covered.contains(true)
+        guard anyHole, anyCovered else { return clamped }
+
+        let clampedSnapshot = clamped
+        let (fr, fc) = edtIndices(covered: covered, H: H, W: W)
+        var cur = [Float](repeating: 0, count: H * W * 3)
+        cur.withUnsafeMutableBufferPointer { dstBuf in
+            let dst = dstBuf.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: H) { r in
+                let rowOff = r * W
+                for c in 0 ..< W {
+                    let p = rowOff + c
+                    let src = (Int(fr[p]) * W + Int(fc[p])) * 3
+                    let d = p * 3
+                    dst[d] = clampedSnapshot[src]
+                    dst[d + 1] = clampedSnapshot[src + 1]
+                    dst[d + 2] = clampedSnapshot[src + 2]
+                }
+            }
+        }
+
+        // Smooth Voronoi seam ridges inside uncovered holes while keeping covered pixels exact.
+        var nxt = cur
+        for _ in 0 ..< 4 {
+            let srcBuf = cur
+            nxt.withUnsafeMutableBufferPointer { dstBuf in
+                let dst = dstBuf.baseAddress!
+                DispatchQueue.concurrentPerform(iterations: H) { r in
+                    let r0 = max(0, r - 1), r1 = min(H - 1, r + 1)
+                    let rowOff = r * W
+                    for c in 0 ..< W {
+                        let p = rowOff + c
+                        if covered[p] { continue }
+                        let c0 = max(0, c - 1), c1 = min(W - 1, c + 1)
+                        var sr: Float = 0, sg: Float = 0, sb: Float = 0
+                        var cnt: Float = 0
+                        for nr in r0 ... r1 {
+                            let nRow = nr * W
+                            for nc in c0 ... c1 {
+                                let np = (nRow + nc) * 3
+                                sr += srcBuf[np]; sg += srcBuf[np + 1]; sb += srcBuf[np + 2]
+                                cnt += 1
+                            }
+                        }
+                        let inv = 1.0 / cnt
+                        let d = p * 3
+                        dst[d] = sr * inv; dst[d + 1] = sg * inv; dst[d + 2] = sb * inv
+                    }
+                }
+            }
+            swap(&cur, &nxt)
+        }
+        return cur
     }
 }

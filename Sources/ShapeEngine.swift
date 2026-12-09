@@ -38,8 +38,9 @@ final class ShapeEngine {
     /// Mirrors the old `GenerationService.run` contract: callbacks may arrive on a
     /// background queue; the caller hops to the main actor.
     @discardableResult
-    func generate(imageURL: URL, output: URL, weightsURL: URL, quantize: Int,
-                  steps: Int, guidance: Float, resolution: Int, seed: UInt64,
+    func generate(imageURL: URL, extraImageURLs: [URL] = [], output: URL, weightsURL: URL,
+                  adapterURL: URL? = nil, quantize: Int, steps: Int, guidance: Float,
+                  resolution: Int, seed: UInt64,
                   onProgress: @escaping (String, String?, Double?) -> Void,
                   onPreview: @escaping (URL) -> Void,
                   onFinish: @escaping (GenerationOutcome) -> Void) -> Run {
@@ -50,9 +51,10 @@ final class ShapeEngine {
             guard let cg = Self.loadCGImage(imageURL) else {
                 onFinish(.failure("Couldn't read the input image.")); return
             }
+            let extraCGs = extraImageURLs.compactMap { Self.loadCGImage($0) }
 
-            // Reuse the resident model when the weights + quantization match.
-            let key = "\(weightsURL.path)#\(quantize)"
+            // Reuse the resident model when the weights + adapter + quantization match.
+            let key = "\(weightsURL.path)#\(adapterURL?.path ?? "")#\(quantize)"
             let gen: ShapeGenerator
             if self.cachedKey == key, let g = self.cachedGen {
                 gen = g
@@ -61,7 +63,8 @@ final class ShapeEngine {
                 self.cachedKey = nil
                 self.cachedGen = nil                 // free the previous model before loading a new one
                 do {
-                    gen = try ShapeGenerator(weightsURL: weightsURL, quantize: quantize)
+                    gen = try ShapeGenerator(weightsURL: weightsURL, adapterURL: adapterURL,
+                                             quantize: quantize)
                 } catch {
                     onFinish(.failure("Couldn't load the model: \(error.localizedDescription)"))
                     return
@@ -73,7 +76,7 @@ final class ShapeEngine {
 
             let dir = output.deletingLastPathComponent()
             var previewIdx = 0
-            let mesh = gen.generate(image: cg, steps: steps, guidance: guidance, seed: seed,
+            let mesh = gen.generate(image: cg, extraImages: extraCGs, steps: steps, guidance: guidance, seed: seed,
                                     resolution: resolution, octree: true,
                                     isCancelled: { run.cancelled },
                                     onPreview: { m in
@@ -88,7 +91,7 @@ final class ShapeEngine {
             if run.cancelled { onFinish(.failure("Cancelled")); return }
             guard let mesh else { onFinish(.failure("The model didn't produce a mesh.")); return }
             do {
-                try ShapeMeshWriter.writeMesh(mesh, to: output)
+                try ShapeMeshWriter.writeMesh(mesh, to: output, smooth: true)
                 if run.cancelled {                                 // close the post-write cancel window
                     try? FileManager.default.removeItem(at: output)
                     onFinish(.failure("Cancelled")); return
@@ -135,14 +138,20 @@ final class ShapeEngine {
 /// (`[i32 nV][i32 nF][f32 verts][f32 normals][i32 faces]`), computing area-weighted
 /// vertex normals the marching-cubes output doesn't carry.
 enum ShapeMeshWriter {
-    static func writeMesh(_ mesh: Mesh, to url: URL) throws {
-        let verts = mesh.vertices
-        let faces = mesh.faces
-        let n = verts.count, m = faces.count
-        guard n > 0, m > 0 else {
+    static func writeMesh(_ mesh: Mesh, to url: URL, smooth: Bool = false) throws {
+        var verts = mesh.vertices
+        var faces = mesh.faces
+        guard !verts.isEmpty, !faces.isEmpty else {
             throw NSError(domain: "ShapeMeshWriter", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "empty mesh"])
         }
+        if smooth && verts.count > 256 {
+            let simdFaces = faces.map { SIMD3<UInt32>($0.0, $0.1, $0.2) }
+            let cleaned = MeshDecimator.removeFloatingIslands(positions: verts, faces: simdFaces)
+            verts = MeshDecimator.taubinSmooth(positions: cleaned.positions, faces: cleaned.faces, iterations: 2)
+            faces = cleaned.faces.map { ($0.x, $0.y, $0.z) }
+        }
+        let n = verts.count, m = faces.count
 
         var normals = [SIMD3<Float>](repeating: .zero, count: n)
         for f in faces {

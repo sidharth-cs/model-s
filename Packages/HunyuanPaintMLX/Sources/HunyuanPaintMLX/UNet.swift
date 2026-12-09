@@ -26,7 +26,7 @@ public struct PaintUNet {
 
     public func callAsFunction(_ sample: MLXArray, _ timestep: MLXArray, _ ctx: MLXArray,
                                classLabels: MLXArray? = nil, xattn: XAttn? = nil) -> MLXArray {
-        let tEmb = Attn.timestepEmbedding(timestep, dim: boc[0])
+        let tEmb = Attn.timestepEmbedding(timestep, dim: boc[0]).asType(sample.dtype)
         var temb = L2D.linear(L2D.silu(L2D.linear(tEmb, w, "time_embedding.linear_1")), w, "time_embedding.linear_2")
         if hasClassEmbed, let cl = classLabels {
             temb = temb + take(w.a("class_embedding.weight"), cl, axis: 0)

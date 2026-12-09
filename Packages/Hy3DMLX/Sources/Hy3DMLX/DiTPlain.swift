@@ -6,6 +6,7 @@ import MLX
 /// Weight keys match the PyTorch module (`blocks.i.*`, `t_embedder.mlp.*`, `x_embedder`).
 public struct DiTPlain {
     let w: [String: MLXArray]
+    private let routedExperts: [String: PlainRoutedExperts]
     let heads: Int
     let hidden: Int
     let depth: Int
@@ -19,7 +20,26 @@ public struct DiTPlain {
     public init(weights: [String: MLXArray], heads: Int = 16, hidden: Int = 2048,
                 depth: Int = 21, moeLayers: Int = 6, experts: Int = 8, topK: Int = 2,
                 bits: Int = 4, groupSize: Int = 64) {
-        self.w = weights
+        var remaining = weights
+        var routedExperts: [String: PlainRoutedExperts] = [:]
+        for layer in 0 ..< depth where PlainDiTSchedule.usesMoE(
+            layer: layer, depth: depth, moeLayers: moeLayers
+        ) {
+            let prefix = "blocks.\(layer).moe"
+            guard let routed = PlainRoutedExperts(weights: remaining, prefix: prefix, count: experts)
+            else { continue }
+            routedExperts[prefix] = routed
+            for expert in 0 ..< experts {
+                for projection in ["net.0.proj", "net.2"] {
+                    let key = "\(prefix).experts.\(expert).\(projection)"
+                    for parameter in ["weight", "weight.scales", "weight.biases", "bias"] {
+                        remaining.removeValue(forKey: "\(key).\(parameter)")
+                    }
+                }
+            }
+        }
+        self.w = remaining
+        self.routedExperts = routedExperts
         self.heads = heads
         self.hidden = hidden
         self.depth = depth
@@ -72,13 +92,40 @@ public struct DiTPlain {
         return lin(o, "\(p).out_proj")
     }
 
-    private func crossAttn(_ x: MLXArray, _ y: MLXArray, _ p: String) -> MLXArray {
-        let B = x.dim(0), N = x.dim(1), M = y.dim(1)
+    /// Precompute per-block cross-attention `(K, V)` from the static image conditioning `cond`
+    /// once before the denoise loop, avoiding redundant `to_k`/`to_v`/`k_norm` projections per step.
+    public func precomputeCrossKV(_ cond: MLXArray) -> [(k: MLXArray, v: MLXArray)] {
+        let B = cond.dim(0), M = cond.dim(1)
+        var out: [(k: MLXArray, v: MLXArray)] = []
+        out.reserveCapacity(depth)
+        for i in 0 ..< depth {
+            let p = "blocks.\(i).attn2"
+            var k = lin(cond, "\(p).to_k").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
+            let v = lin(cond, "\(p).to_v").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
+            k = Layers.rmsNorm(k, g("\(p).k_norm.weight"))
+            out.append((k, v))
+        }
+        return out
+    }
+
+    private func crossAttn(_ x: MLXArray, _ y: MLXArray, _ p: String,
+                           cachedKV: (k: MLXArray, v: MLXArray)? = nil) -> MLXArray {
+        let B = x.dim(0), N = x.dim(1)
         var q = lin(x, "\(p).to_q").reshaped([B, N, heads, -1]).transposed(0, 2, 1, 3)
-        var k = lin(y, "\(p).to_k").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
-        let v = lin(y, "\(p).to_v").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
         q = Layers.rmsNorm(q, g("\(p).q_norm.weight"))
-        k = Layers.rmsNorm(k, g("\(p).k_norm.weight"))
+        let k: MLXArray
+        let v: MLXArray
+        if let cachedKV {
+            k = cachedKV.k
+            v = cachedKV.v
+        } else {
+            let M = y.dim(1)
+            k = Layers.rmsNorm(
+                lin(y, "\(p).to_k").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3),
+                g("\(p).k_norm.weight")
+            )
+            v = lin(y, "\(p).to_v").reshaped([B, M, heads, -1]).transposed(0, 2, 1, 3)
+        }
         let o = Layers.sdpa(q, k, v).transposed(0, 2, 1, 3).reshaped([B, N, -1])
         return lin(o, "\(p).out_proj")
     }
@@ -96,6 +143,13 @@ public struct DiTPlain {
         let order = argSort(scores, axis: -1)
         let topIdx = order[0..., (experts - topK)...]
         let topW = takeAlong(scores, topIdx, axis: -1)
+        let shared = geluFF(flat, "\(p).shared_experts")
+        if let routed = routedExperts[p] {
+            let mixed = routed(flat, indices: topIdx, weights: topW, bits: bits, groupSize: groupSize)
+            return (mixed + shared).reshaped([B, N, D])
+        }
+
+        // Legacy or custom checkpoints can mix projection layouts across experts.
         var routedW = zeros(like: scores)
         for slot in 0 ..< topK {
             routedW = putAlong(routedW, topIdx[0..., slot].reshaped([B * N, 1]),
@@ -107,18 +161,18 @@ public struct DiTPlain {
             let weight = routedW[0..., e].reshaped([B * N, 1])
             mixed = mixed + out * weight
         }
-        let shared = geluFF(flat, "\(p).shared_experts")
         return (mixed + shared).reshaped([B, N, D])
     }
 
-    private func block(_ x: MLXArray, _ cond: MLXArray, _ i: Int, skip: MLXArray?) -> MLXArray {
+    private func block(_ x: MLXArray, _ cond: MLXArray, _ i: Int, skip: MLXArray?,
+                       cachedKV: (k: MLXArray, v: MLXArray)? = nil) -> MLXArray {
         let p = "blocks.\(i)"
         var h = x
         if let skip {
             h = ln(lin(concatenated([skip, h], axis: -1), "\(p).skip_linear"), "\(p).skip_norm")
         }
         h = h + selfAttn(ln(h, "\(p).norm1"), "\(p).attn1")
-        h = h + crossAttn(ln(h, "\(p).norm2"), cond, "\(p).attn2")
+        h = h + crossAttn(ln(h, "\(p).norm2"), cond, "\(p).attn2", cachedKV: cachedKV)
         let ffIn = ln(h, "\(p).norm3")
         if PlainDiTSchedule.usesMoE(layer: i, depth: depth, moeLayers: moeLayers) {
             h = h + moe(ffIn, "\(p).moe")
@@ -129,7 +183,8 @@ public struct DiTPlain {
     }
 
     public func callAsFunction(_ x: MLXArray, _ t: MLXArray, _ cond: MLXArray,
-                               guidance: MLXArray? = nil) -> MLXArray {
+                               guidance: MLXArray? = nil,
+                               cachedKV: [(k: MLXArray, v: MLXArray)]? = nil) -> MLXArray {
         _ = guidance
         let c = timeEmbed(t)
         var h = concatenated([c, lin(x, "x_embedder")], axis: 1)
@@ -140,7 +195,7 @@ public struct DiTPlain {
             case .pop: skipIn = skips.popLast()
             case .push, .midpoint: skipIn = nil
             }
-            h = block(h, cond, i, skip: skipIn)
+            h = block(h, cond, i, skip: skipIn, cachedKV: cachedKV?[i])
             if PlainDiTSchedule.skip(layer: i, depth: depth) == .push { skips.append(h) }
         }
         h = ln(h, "final_layer.norm_final")

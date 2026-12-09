@@ -7,7 +7,7 @@ struct PaintSettingsPopover: View {
     @Environment(ProjectStore.self) private var store
     let projectID: Project.ID
 
-    private let resStops = [256, 384, 512]
+    private let resStops = [256, 384, 512, 768]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -55,6 +55,22 @@ struct PaintSettingsPopover: View {
                    index: qualityIndex, count: PaintQuality.ordered.count, low: "Fast", high: "Best")
         Divider()
         memoryRow(p)
+        Divider()
+        delightAndObliqueRows(p)
+    }
+
+    @ViewBuilder
+    private func delightAndObliqueRows(_ p: Project) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Delight reference image", isOn: delightBinding).toggleStyle(.switch)
+            Text("Removes baked-in shadows/glare for cleaner PBR relighting")
+                .font(.caption2).foregroundStyle(.tertiary)
+            if p.paintModel == .large {
+                Toggle("8-view oblique coverage", isOn: obliqueBinding).toggleStyle(.switch)
+                Text("Adds ±30° elevation angles for undersides and sloped surfaces")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -79,6 +95,8 @@ struct PaintSettingsPopover: View {
             Text("4× upscale views before baking — sharper, slower")
                 .font(.caption2).foregroundStyle(.tertiary)
         }
+        Divider()
+        delightAndObliqueRows(p)
         Divider()
         seedRow(p)
     }
@@ -190,6 +208,14 @@ struct PaintSettingsPopover: View {
     private var superresBinding: Binding<Bool> {
         Binding(get: { store.project(projectID)?.paintSuperres ?? false },
                 set: { store.setPaintSuperres($0, for: projectID) })
+    }
+    private var delightBinding: Binding<Bool> {
+        Binding(get: { store.project(projectID)?.paintDelight ?? false },
+                set: { store.setPaintDelight($0, for: projectID) })
+    }
+    private var obliqueBinding: Binding<Bool> {
+        Binding(get: { store.project(projectID)?.paintOblique ?? false },
+                set: { store.setPaintOblique($0, for: projectID) })
     }
     private var facesIndex: Binding<Int> {
         Binding(get: { PaintQuality.faceStops.firstIndex(of: store.project(projectID)?.paintFaces ?? 120_000) ?? 2 },

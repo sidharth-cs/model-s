@@ -5,8 +5,8 @@ import ImageIO
 /// What the viewer is showing right now.
 enum ViewerContent: Equatable {
     case mesh(URL)                    // binary .mesh (preview or final shape)
-    case texturedMesh(URL, URL)       // .tmesh (with UVs) + texture image
-    case pbrMesh(URL, albedo: URL, metallicRoughness: URL)  // .tmesh + albedo + MR (G=rough, B=metal)
+    case texturedMesh(URL, URL, normal: URL? = nil, ao: URL? = nil)       // .tmesh (with UVs) + texture image
+    case pbrMesh(URL, albedo: URL, metallicRoughness: URL, normal: URL? = nil, ao: URL? = nil)  // .tmesh + albedo + MR
     case points(URL)                  // a streaming near-surface point cloud (.bin float32 xyz)
 }
 
@@ -116,9 +116,10 @@ struct MeshViewer: NSViewRepresentable {
     private static func load(_ content: ViewerContent) -> (node: SCNNode, center: SCNVector3, radius: CGFloat)? {
         switch content {
         case .mesh(let url):                      return loadMesh(url)
-        case .texturedMesh(let mesh, let tex):    return loadTexturedMesh(mesh, texture: tex)
-        case .pbrMesh(let mesh, let albedo, let mr):
-            return loadTexturedMesh(mesh, texture: albedo, metallicRoughness: mr)
+        case .texturedMesh(let mesh, let tex, let normal, let ao):
+            return loadTexturedMesh(mesh, texture: tex, normal: normal, ao: ao)
+        case .pbrMesh(let mesh, let albedo, let mr, let normal, let ao):
+            return loadTexturedMesh(mesh, texture: albedo, metallicRoughness: mr, normal: normal, ao: ao)
         case .points(let url):                    return loadPoints(url)
         }
     }
@@ -128,7 +129,9 @@ struct MeshViewer: NSViewRepresentable {
     /// to physically-based lighting: albedo → diffuse, and the MR map is split into
     /// its glTF channels — G → roughness, B → metalness — as grayscale images.
     private static func loadTexturedMesh(_ url: URL, texture: URL,
-                                         metallicRoughness: URL? = nil) -> (SCNNode, SCNVector3, CGFloat)? {
+                                         metallicRoughness: URL? = nil,
+                                         normal: URL? = nil,
+                                         ao: URL? = nil) -> (SCNNode, SCNVector3, CGFloat)? {
         guard let data = try? Data(contentsOf: url), data.count >= 8 else { return nil }
         let n = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: Int32.self) })
         let m = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: Int32.self) })
@@ -171,6 +174,18 @@ struct MeshViewer: NSViewRepresentable {
             }
         } else {
             material.lightingModel = .blinn
+        }
+        if let normalURL = normal, let normalImg = NSImage(contentsOf: normalURL) {
+            material.normal.contents = normalImg
+            material.normal.intensity = 1.0
+            material.normal.wrapS = .repeat
+            material.normal.wrapT = .repeat
+        }
+        if let aoURL = ao, let aoImg = NSImage(contentsOf: aoURL) {
+            material.ambientOcclusion.contents = aoImg
+            material.ambientOcclusion.intensity = 1.0
+            material.ambientOcclusion.wrapS = .repeat
+            material.ambientOcclusion.wrapT = .repeat
         }
         geometry.materials = [material]
 

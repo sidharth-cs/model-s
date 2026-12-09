@@ -43,6 +43,132 @@ enum MeshDecimator {
         case unreadable(String)
     }
 
+    /// Remove small detached floating islands (e.g. Marching Cubes noise specks) whose
+    /// face count is below `minFaceFraction` of the total faces. Always preserves the
+    /// largest connected component. Deterministic O(F α(V)) union-find.
+    static func removeFloatingIslands(positions: [SIMD3<Float>], faces: [SIMD3<UInt32>],
+                                      minFaceFraction: Float = 0.01)
+        -> (positions: [SIMD3<Float>], faces: [SIMD3<UInt32>]) {
+        let n = positions.count
+        let m = faces.count
+        guard n > 3, m > 4 else { return (positions, faces) }
+
+        var parent = Array(0..<n)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r {
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            }
+            return r
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+
+        for f in faces {
+            let a = Int(f.x), b = Int(f.y), c = Int(f.z)
+            guard a < n, b < n, c < n else { continue }
+            unite(a, b)
+            unite(b, c)
+        }
+
+        var compFaces: [Int: Int] = [:]
+        var largestRoot = -1
+        var largestCount = 0
+        for f in faces {
+            let a = Int(f.x)
+            guard a < n else { continue }
+            let r = find(a)
+            let cnt = compFaces[r, default: 0] + 1
+            compFaces[r] = cnt
+            if cnt > largestCount {
+                largestCount = cnt
+                largestRoot = r
+            }
+        }
+        guard compFaces.count > 1, largestRoot >= 0 else { return (positions, faces) }
+
+        let threshold = max(1, Int(Float(m) * minFaceFraction))
+        var keptFaces: [SIMD3<UInt32>] = []
+        keptFaces.reserveCapacity(m)
+        var remap = [Int32](repeating: -1, count: n)
+        var keptVerts: [SIMD3<Float>] = []
+        keptVerts.reserveCapacity(n)
+
+        for f in faces {
+            let a = Int(f.x), b = Int(f.y), c = Int(f.z)
+            guard a < n, b < n, c < n else { continue }
+            let r = find(a)
+            if r != largestRoot && compFaces[r, default: 0] < threshold { continue }
+            func map(_ v: Int) -> UInt32 {
+                if remap[v] >= 0 { return UInt32(remap[v]) }
+                let idx = Int32(keptVerts.count)
+                remap[v] = idx
+                keptVerts.append(positions[v])
+                return UInt32(idx)
+            }
+            keptFaces.append(SIMD3<UInt32>(map(a), map(b), map(c)))
+        }
+        return keptFaces.isEmpty ? (positions, faces) : (keptVerts, keptFaces)
+    }
+
+    /// Volume-preserving Taubin smoothing (alternating λ > 0 shrink and μ < 0 inflate
+    /// Laplacian passes) to remove Marching Cubes voxel stair-stepping without shrinking
+    /// thin features. Deterministic and boundary-safe.
+    static func taubinSmooth(positions: [SIMD3<Float>], faces: [SIMD3<UInt32>],
+                             iterations: Int = 2, lambda: Float = 0.5, mu: Float = -0.53) -> [SIMD3<Float>] {
+        let n = positions.count
+        guard n > 3, !faces.isEmpty, iterations > 0 else { return positions }
+
+        // Build adjacency + detect open boundary vertices via directed edge counts.
+        var edgeCounts: [UInt64: Int] = [:]
+        edgeCounts.reserveCapacity(faces.count * 3)
+        var adj = [[Int]](repeating: [], count: n)
+        for f in faces {
+            let a = Int(f.x), b = Int(f.y), c = Int(f.z)
+            guard a < n, b < n, c < n else { continue }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let lo = UInt64(min(u, v)), hi = UInt64(max(u, v))
+                let key = (lo << 32) | hi
+                let prev = edgeCounts[key, default: 0]
+                edgeCounts[key] = prev + 1
+                if prev == 0 {
+                    adj[u].append(v)
+                    adj[v].append(u)
+                }
+            }
+        }
+        var isBoundary = [Bool](repeating: false, count: n)
+        for (key, count) in edgeCounts where count == 1 {
+            isBoundary[Int(key >> 32)] = true
+            isBoundary[Int(key & 0xFFFF_FFFF)] = true
+        }
+
+        var cur = positions
+        var nxt = positions
+        func step(factor: Float) {
+            for i in 0..<n {
+                if isBoundary[i] || adj[i].isEmpty {
+                    nxt[i] = cur[i]
+                    continue
+                }
+                var sum = SIMD3<Float>.zero
+                for nb in adj[i] { sum += cur[nb] }
+                let avg = sum / Float(adj[i].count)
+                let p = cur[i] + factor * (avg - cur[i])
+                nxt[i] = (p.x.isFinite && p.y.isFinite && p.z.isFinite) ? p : cur[i]
+            }
+            swap(&cur, &nxt)
+        }
+        for _ in 0..<iterations {
+            step(factor: lambda)
+            step(factor: mu)
+        }
+        return cur
+    }
+
     /// Decimate positions+faces to at most `faceBudget` triangles. A no-op copy when
     /// already at/under budget. Never returns NaN positions.
     static func decimate(positions: [SIMD3<Float>], faces: [SIMD3<UInt32>],

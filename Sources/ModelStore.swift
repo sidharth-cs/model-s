@@ -61,13 +61,23 @@ enum ModelStore {
     // MARK: - engine path resolution
 
     /// The single safetensors checkpoint the in-process `ShapeGenerator` loads.
-    /// nil unless the model is fully installed.
+    /// nil unless the model (and any base model it depends on) is fully installed.
     static func shapeWeightsFile(for model: ShapeModel) -> URL? {
         guard isInstalled(model.modelID) else { return nil }
-        let dir = installDir(for: model.modelID)
-        // 2.1 is the split Hugging Face bundle. The loader reads the siblings.
-        let name = model == .v21 ? "dit.safetensors" : "model.fp16.safetensors"
-        return dir.appendingPathComponent(name)
+        if let base = model.modelID.baseModel, !isInstalled(base) { return nil }
+        switch model {
+        case .small, .large:
+            return installDir(for: model.modelID).appendingPathComponent("model.fp16.safetensors")
+        case .v21, .v21smd:
+            // 2.1 is the split Hugging Face bundle. The loader reads the siblings.
+            return installDir(for: .shape21).appendingPathComponent("dit.safetensors")
+        }
+    }
+
+    /// Optional adapter safetensors file fused into the base shape checkpoint (e.g. 2.1 SMD).
+    static func shapeAdapterFile(for model: ShapeModel) -> URL? {
+        guard model == .v21smd, isInstalled(.shape21SMD) else { return nil }
+        return installDir(for: .shape21SMD).appendingPathComponent("lora/lora.safetensors")
     }
 
     /// The weights root handed to the vendored `PaintPipeline`. The pipeline

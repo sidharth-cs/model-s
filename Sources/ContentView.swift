@@ -6,6 +6,7 @@ struct ContentView: View {
     @Environment(AppRuntime.self) private var runtime
     @Environment(ProjectStore.self) private var store
     @Environment(\.openSettings) private var openSettings
+    @State private var showBatchSheet = false
 
     var body: some View {
         @Bindable var store = store
@@ -26,11 +27,25 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem {
                     Button {
+                        showBatchSheet = true
+                    } label: {
+                        Label("Batch Generate", systemImage: "photo.stack")
+                    }
+                    .help("Batch Generate from multiple 2D images…")
+                    .disabled(runtime.isBatchRunning)
+                }
+                ToolbarItem {
+                    Button {
                         store.newProject()
                     } label: {
                         Label("New Project", systemImage: "plus")
                     }
                     .help("New Project")
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !runtime.batchItems.isEmpty {
+                    batchStatusBar
                 }
             }
             .overlay {
@@ -55,6 +70,11 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: $showBatchSheet) {
+            BatchGenerateSheet()
+                .environment(runtime)
+                .environment(store)
+        }
         .sheet(isPresented: onboardingPresented) {
             OnboardingView()
                 .environment(runtime)
@@ -63,6 +83,53 @@ struct ContentView: View {
         .onChange(of: runtime.modelManagerSignal) { _, _ in
             openSettings()                       // generation CTA without weights (§4.9)
         }
+    }
+
+    private var batchStatusBar: some View {
+        let total = runtime.batchItems.count
+        let done = runtime.batchCompletedCount
+        return VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack(spacing: 6) {
+                if runtime.isBatchRunning, let active = runtime.batchActiveItem {
+                    ProgressView().controlSize(.mini)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Batch \(min(done + 1, total))/\(total) · \(active.name)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Text(active.phase.label)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Stop", role: .destructive) { runtime.cancelBatch() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                } else {
+                    Image(systemName: runtime.batchFailedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(runtime.batchFailedCount > 0 ? .orange : .green)
+                        .font(.caption)
+                    Text(runtime.batchHasQueued ? "Batch paused (\(done)/\(total))" : "Batch done (\(done)/\(total))")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    if runtime.batchHasQueued {
+                        Button("Resume") { runtime.resumeBatch() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    } else if runtime.batchFailedCount > 0 {
+                        Button("Retry Failed") { runtime.retryFailedBatch() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
+                    Button("Dismiss") { runtime.dismissBatchSummary() }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(.bar)
     }
 
     /// First-run sheet visibility mirrors §4.1: shown while phase == onboarding.

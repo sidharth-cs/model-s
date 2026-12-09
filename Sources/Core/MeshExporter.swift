@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// A user-pickable export format for the generated mesh.
 enum MeshExportFormat: String, CaseIterable, Identifiable {
@@ -54,18 +55,31 @@ enum MeshExporter {
         /// B = metallic). Provided by the PBR paint path; GLB embeds it alongside
         /// the base color.
         let metallicRoughnessPNG: Data?
+        /// Optional tangent-space normal map PNG baked from the high-poly shape.
+        let normalPNG: Data?
+        /// Optional ambient occlusion map PNG baked from the high-poly shape.
+        let aoPNG: Data?
     }
 
     // MARK: - Public entry point
 
-    /// Read `meshURL` (+ optional `texture` and `metallicRoughness`) and write
+    /// Read `meshURL` (+ optional `texture`, `metallicRoughness`, `normal`, `ao`) and write
     /// `format` to `dest`. OBJ additionally writes a companion `.mtl` and `.png`
-    /// next to `dest`. `metallicRoughness` affects GLB only (§4.8: PBR GLB carries
-    /// albedo + metallic-roughness); the other formats have no standard slot for it.
+    /// next to `dest`. Extra PBR/detail maps affect GLB only.
     static func export(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
+                       normal: URL? = nil, ao: URL? = nil,
+                       normalizeAndGround: Bool = false,
+                       lodFaceBudget: Int? = nil,
                        format: MeshExportFormat, to dest: URL) throws {
-        let mesh = try read(meshURL: meshURL, textureURL: texture,
-                            metallicRoughnessURL: metallicRoughness)
+        var mesh = try read(meshURL: meshURL, textureURL: texture,
+                            metallicRoughnessURL: metallicRoughness,
+                            normalURL: normal, aoURL: ao)
+        if let budget = lodFaceBudget, budget > 0, mesh.faceCount > budget {
+            mesh = Self.decimateLOD(mesh, faceBudget: budget)
+        }
+        if normalizeAndGround {
+            mesh = Self.normalizeAndGround(mesh)
+        }
         switch format {
         case .stl: try encodeSTL(mesh).write(to: dest)
         case .ply: try encodePLY(mesh).write(to: dest)
@@ -90,7 +104,9 @@ enum MeshExporter {
     // MARK: - Reading
 
     static func read(meshURL: URL, textureURL: URL?,
-                     metallicRoughnessURL: URL? = nil) throws -> MeshData {
+                     metallicRoughnessURL: URL? = nil,
+                     normalURL: URL? = nil,
+                     aoURL: URL? = nil) throws -> MeshData {
         guard let data = try? Data(contentsOf: meshURL), data.count >= 8 else { throw ExportError.unreadable }
         let n = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: Int32.self) })
         let m = Int(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: Int32.self) })
@@ -116,11 +132,15 @@ enum MeshExporter {
         if let textureURL { png = try? Data(contentsOf: textureURL) }
         var mrPNG: Data? = nil
         if let metallicRoughnessURL { mrPNG = try? Data(contentsOf: metallicRoughnessURL) }
+        var normalPNG: Data? = nil
+        if let normalURL { normalPNG = try? Data(contentsOf: normalURL) }
+        var aoPNG: Data? = nil
+        if let aoURL { aoPNG = try? Data(contentsOf: aoURL) }
 
         return MeshData(vertCount: n, faceCount: m, verts: verts, normals: normals, uvs: uvs,
                         indices: indices, rawVerts: rawVerts, rawNormals: rawNormals,
                         rawUVs: rawUVs, rawFaces: rawFaces, texturePNG: png,
-                        metallicRoughnessPNG: mrPNG)
+                        metallicRoughnessPNG: mrPNG, normalPNG: normalPNG, aoPNG: aoPNG)
     }
 
     private static func floats(_ d: Data, count: Int) -> [Float] {
@@ -137,6 +157,142 @@ enum MeshExporter {
             for i in 0..<count { out[i] = raw.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self) }
         }
         return out
+    }
+
+    /// Center X/Z at 0, place the bottom on Y = 0, and uniformly scale so the largest
+    /// bounding-box dimension equals 1.0. Normals are invariant under uniform positive scale.
+    static func normalizeAndGround(_ mesh: MeshData) -> MeshData {
+        let n = mesh.vertCount
+        guard n > 0 else { return mesh }
+        var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
+        var minY = Float.greatestFiniteMagnitude, maxY = -Float.greatestFiniteMagnitude
+        var minZ = Float.greatestFiniteMagnitude, maxZ = -Float.greatestFiniteMagnitude
+        let v = mesh.verts
+        for i in 0..<n {
+            let x = v[i * 3], y = v[i * 3 + 1], z = v[i * 3 + 2]
+            if x < minX { minX = x }; if x > maxX { maxX = x }
+            if y < minY { minY = y }; if y > maxY { maxY = y }
+            if z < minZ { minZ = z }; if z > maxZ { maxZ = z }
+        }
+        let extent = max(maxX - minX, max(maxY - minY, maxZ - minZ))
+        let scale: Float = extent > 1e-6 ? (1.0 / extent) : 1.0
+        let cx = (minX + maxX) * 0.5
+        let cz = (minZ + maxZ) * 0.5
+
+        var outVerts = [Float](repeating: 0, count: n * 3)
+        var rawVerts = Data(capacity: n * 12)
+        for i in 0..<n {
+            let nx = (v[i * 3] - cx) * scale
+            let ny = (v[i * 3 + 1] - minY) * scale
+            let nz = (v[i * 3 + 2] - cz) * scale
+            outVerts[i * 3] = nx
+            outVerts[i * 3 + 1] = ny
+            outVerts[i * 3 + 2] = nz
+            rawVerts.appendLE(nx); rawVerts.appendLE(ny); rawVerts.appendLE(nz)
+        }
+        return MeshData(vertCount: mesh.vertCount, faceCount: mesh.faceCount,
+                        verts: outVerts, normals: mesh.normals, uvs: mesh.uvs,
+                        indices: mesh.indices, rawVerts: rawVerts, rawNormals: mesh.rawNormals,
+                        rawUVs: mesh.rawUVs, rawFaces: mesh.rawFaces, texturePNG: mesh.texturePNG,
+                        metallicRoughnessPNG: mesh.metallicRoughnessPNG,
+                        normalPNG: mesh.normalPNG, aoPNG: mesh.aoPNG)
+    }
+
+    /// Build a lightweight LOD mesh at `faceBudget` triangles via QEM decimation,
+    /// preserving UVs by snapping each surviving vertex to its nearest source vertex
+    /// so it shares the same baked PBR / Normal / AO textures.
+    static func decimateLOD(_ mesh: MeshData, faceBudget: Int) -> MeshData {
+        guard mesh.faceCount > faceBudget, faceBudget >= 100 else { return mesh }
+        var srcPos: [SIMD3<Float>] = []
+        srcPos.reserveCapacity(mesh.vertCount)
+        for i in 0..<mesh.vertCount {
+            srcPos.append(SIMD3<Float>(mesh.verts[i*3], mesh.verts[i*3+1], mesh.verts[i*3+2]))
+        }
+        var srcFaces: [SIMD3<UInt32>] = []
+        srcFaces.reserveCapacity(mesh.faceCount)
+        for f in 0..<mesh.faceCount {
+            srcFaces.append(SIMD3<UInt32>(mesh.indices[f*3], mesh.indices[f*3+1], mesh.indices[f*3+2]))
+        }
+        let dec = MeshDecimator.decimate(positions: srcPos, faces: srcFaces, faceBudget: faceBudget)
+        guard !dec.positions.isEmpty, !dec.faces.isEmpty else { return mesh }
+
+        let n = dec.positions.count, m = dec.faces.count
+        var outVerts = [Float](repeating: 0, count: n * 3)
+        var rawVerts = Data(capacity: n * 12)
+        for i in 0..<n {
+            let p = dec.positions[i]
+            outVerts[i*3] = p.x; outVerts[i*3+1] = p.y; outVerts[i*3+2] = p.z
+            rawVerts.appendLE(p.x); rawVerts.appendLE(p.y); rawVerts.appendLE(p.z)
+        }
+        // Recompute area-weighted vertex normals.
+        var nrmAcc = [SIMD3<Float>](repeating: .zero, count: n)
+        var outIndices = [UInt32](repeating: 0, count: m * 3)
+        var rawFaces = Data(capacity: m * 12)
+        for f in 0..<m {
+            let tri = dec.faces[f]
+            let i0 = Int(tri.x), i1 = Int(tri.y), i2 = Int(tri.z)
+            outIndices[f*3] = tri.x; outIndices[f*3+1] = tri.y; outIndices[f*3+2] = tri.z
+            rawFaces.appendLE(tri.x); rawFaces.appendLE(tri.y); rawFaces.appendLE(tri.z)
+            let fn = simd_cross(dec.positions[i1] - dec.positions[i0], dec.positions[i2] - dec.positions[i0])
+            nrmAcc[i0] += fn; nrmAcc[i1] += fn; nrmAcc[i2] += fn
+        }
+        var outNormals = [Float](repeating: 0, count: n * 3)
+        var rawNormals = Data(capacity: n * 12)
+        for i in 0..<n {
+            let len = simd_length(nrmAcc[i])
+            let u = len > 1e-12 ? nrmAcc[i] / len : SIMD3<Float>(0, 0, 1)
+            outNormals[i*3] = u.x; outNormals[i*3+1] = u.y; outNormals[i*3+2] = u.z
+            rawNormals.appendLE(u.x); rawNormals.appendLE(u.y); rawNormals.appendLE(u.z)
+        }
+
+        // Transfer UVs if present via nearest source vertex lookup in a quantized hash map.
+        var outUVs: [Float]? = nil
+        var rawUVs: Data? = nil
+        if let srcUVs = mesh.uvs {
+            var uvs = [Float](repeating: 0, count: n * 2)
+            var uvData = Data(capacity: n * 8)
+            var exactMap: [SIMD3<Int32>: Int] = [:]
+            exactMap.reserveCapacity(mesh.vertCount)
+            for i in 0..<mesh.vertCount {
+                let p = srcPos[i]
+                let key = SIMD3<Int32>(Int32((p.x * 1000).rounded()),
+                                       Int32((p.y * 1000).rounded()),
+                                       Int32((p.z * 1000).rounded()))
+                if exactMap[key] == nil { exactMap[key] = i }
+            }
+            for i in 0..<n {
+                let p = dec.positions[i]
+                let key = SIMD3<Int32>(Int32((p.x * 1000).rounded()),
+                                       Int32((p.y * 1000).rounded()),
+                                       Int32((p.z * 1000).rounded()))
+                let srcIdx: Int
+                if let hit = exactMap[key] {
+                    srcIdx = hit
+                } else {
+                    var best = 0, bestD2 = Float.greatestFiniteMagnitude
+                    let strideStep = max(1, mesh.vertCount / 4096)
+                    var j = 0
+                    while j < mesh.vertCount {
+                        let d2 = simd_distance_squared(p, srcPos[j])
+                        if d2 < bestD2 { bestD2 = d2; best = j }
+                        j += strideStep
+                    }
+                    srcIdx = best
+                }
+                let u = srcUVs[srcIdx * 2], v = srcUVs[srcIdx * 2 + 1]
+                uvs[i*2] = u; uvs[i*2+1] = v
+                uvData.appendLE(u); uvData.appendLE(v)
+            }
+            outUVs = uvs
+            rawUVs = uvData
+        }
+
+        return MeshData(vertCount: n, faceCount: m,
+                        verts: outVerts, normals: outNormals, uvs: outUVs,
+                        indices: outIndices, rawVerts: rawVerts, rawNormals: rawNormals,
+                        rawUVs: rawUVs, rawFaces: rawFaces, texturePNG: mesh.texturePNG,
+                        metallicRoughnessPNG: mesh.metallicRoughnessPNG,
+                        normalPNG: mesh.normalPNG, aoPNG: mesh.aoPNG)
     }
 
     // MARK: - STL (binary, little-endian)
@@ -272,6 +428,8 @@ enum MeshExporter {
         // PBR: a metallic-roughness map rides along only when the base color does
         // (both sample the same TEXCOORD_0 per glTF 2.0 pbrMetallicRoughness).
         let hasMR = hasUV && mesh.metallicRoughnessPNG != nil
+        let hasNormal = hasUV && mesh.normalPNG != nil
+        let hasAO = hasUV && mesh.aoPNG != nil
 
         // BIN buffer — concatenate the raw LE slices (already in glTF's expected byte layout),
         // 4-byte aligned by construction (12n, 12n, 8n, 12m are all multiples of 4).
@@ -299,6 +457,20 @@ enum MeshExporter {
             mrOffset = bin.count
             mrLen = mr.count
             bin.append(mr)
+        }
+        var normalOffset = 0, normalLen = 0
+        if hasNormal, let nrmPNG = mesh.normalPNG {
+            while bin.count % 4 != 0 { bin.append(0) }
+            normalOffset = bin.count
+            normalLen = nrmPNG.count
+            bin.append(nrmPNG)
+        }
+        var aoOffset = 0, aoLen = 0
+        if hasAO, let aoPNG = mesh.aoPNG {
+            while bin.count % 4 != 0 { bin.append(0) }
+            aoOffset = bin.count
+            aoLen = aoPNG.count
+            bin.append(aoPNG)
         }
         let bufferLen = bin.count       // logical buffer length (unpadded)
         while bin.count % 4 != 0 { bin.append(0) }     // pad chunk to 4 bytes
@@ -370,8 +542,27 @@ enum MeshExporter {
                 pbr["metallicFactor"] = 0.0
                 pbr["roughnessFactor"] = 1.0
             }
+            var material: [String: Any] = ["name": "painted", "pbrMetallicRoughness": pbr]
+            if hasNormal {
+                let nrmBV = nextBV
+                bufferViews.append(["buffer": 0, "byteOffset": normalOffset, "byteLength": normalLen])
+                nextBV += 1
+                let idx = images.count
+                images.append(["bufferView": nrmBV, "mimeType": "image/png"])
+                textures.append(["sampler": 0, "source": idx])
+                material["normalTexture"] = ["index": idx]
+            }
+            if hasAO {
+                let aoBV = nextBV
+                bufferViews.append(["buffer": 0, "byteOffset": aoOffset, "byteLength": aoLen])
+                nextBV += 1
+                let idx = images.count
+                images.append(["bufferView": aoBV, "mimeType": "image/png"])
+                textures.append(["sampler": 0, "source": idx])
+                material["occlusionTexture"] = ["index": idx]
+            }
             primitive["material"] = 0
-            json["materials"] = [["name": "painted", "pbrMetallicRoughness": pbr]]
+            json["materials"] = [material]
             json["textures"] = textures
             json["images"] = images
             json["samplers"] = [["magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497]]

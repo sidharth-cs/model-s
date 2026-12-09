@@ -50,10 +50,10 @@ targets:
         product: HunyuanPaintMLX
     settings:
       base:
-        PRODUCT_NAME: Modelr2
+        PRODUCT_NAME: "Model S"
         PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.Modelr2
         GENERATE_INFOPLIST_FILE: "YES"
-        INFOPLIST_KEY_CFBundleDisplayName: Modelr2
+        INFOPLIST_KEY_CFBundleDisplayName: "Model S"
         INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.graphics-design"
         INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 Zimeng"
         INFOPLIST_KEY_NSHighResolutionCapable: "YES"
@@ -80,6 +80,7 @@ targets:
       - Packages/HunyuanPaintMLX/Sources/HunyuanPaintMLX/PaintQuant.swift
       - Packages/Hy3DMLX/Sources/Hy3DMLX/PlainDiTSchedule.swift
       - Packages/Hy3DMLX/Sources/Hy3DMLX/Shape21Layout.swift
+      - Packages/Hy3DMLX/Sources/Hy3DMLX/SMDShapeSchedule.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zimeng.ModelrTests

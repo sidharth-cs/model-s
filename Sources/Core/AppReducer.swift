@@ -154,7 +154,8 @@ enum AppReducer {
             case .idle, .failed: break
             default: return effects                      // already running — UI shows Stop
             }
-            guard state.installState(model).isInstalled else {
+            let baseReady = model.baseModel.map { state.installState($0).isInstalled } ?? true
+            guard state.installState(model).isInstalled && baseReady else {
                 effects.append(.openModelManager)        // §4.9 weightsMissing
                 break
             }

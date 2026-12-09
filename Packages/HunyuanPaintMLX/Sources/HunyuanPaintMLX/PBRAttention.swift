@@ -19,7 +19,7 @@ public enum PBR {
 
     /// apply_rotary_emb: x [B,heads,L,hd]; cos/sin [B,L,hd].
     static func applyRotary(_ x: MLXArray, _ cos: MLXArray, _ sin: MLXArray) -> MLXArray {
-        let c = cos.expandedDimensions(axis: 1), s = sin.expandedDimensions(axis: 1)
+        let c = cos.asType(x.dtype).expandedDimensions(axis: 1), s = sin.asType(x.dtype).expandedDimensions(axis: 1)
         let shp = x.shape
         let x2 = x.reshaped([shp[0], shp[1], shp[2], shp[3] / 2, 2])
         let parts = split(x2, parts: 2, axis: -1)               // real, imag (each [...,1])

@@ -78,7 +78,7 @@ final class ProjectStorePaintTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged.outMR.path))
 
         // The viewer picks the PBR content variant when the MR map is present.
-        if case .pbrMesh(_, _, let mr)? = store.currentViewerContent(for: store.project(id)!) {
+        if case .pbrMesh(_, _, let mr, _, _)? = store.currentViewerContent(for: store.project(id)!) {
             XCTAssertEqual(mr.lastPathComponent, staged.outMR.lastPathComponent)
         } else {
             XCTFail("expected .pbrMesh viewer content")

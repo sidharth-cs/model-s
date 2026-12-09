@@ -10,6 +10,7 @@ public final class ShapeGenerator {
     public let vae: VAE
     public let dino: DINOv2
     public let numLatents: Int
+    public let isSMD: Bool
     var guidanceEmbed: Bool { plain == nil && (dit?.guidanceEmbed ?? false) }
 
     /// Load a bundled 2mini checkpoint (single `.safetensors`) and build DiT + VAE + DINOv2.
@@ -18,28 +19,53 @@ public final class ShapeGenerator {
     /// `quantize`: 0 = fp16, or 4 / 8 for weights-only quantization of the bulk DiT + DINO linears
     /// (group size 64; VAE, norms, embedders + the projection/skip linears stay fp16). 4-bit cuts
     /// resident weights ~2.5× (≈3.6 GB -> ≈1.4 GB).
-    public init(weightsURL: URL, dtype: DType = .float16, quantize: Int = 0,
+    public init(weightsURL: URL, adapterURL: URL? = nil, dtype: DType = .float16, quantize: Int = 0,
                 numLatents: Int = 512, cacheLimitMB: Int = 256) throws {
         MLX.Memory.cacheLimit = cacheLimitMB * 1024 * 1024    // keep the buffer cache off the jetsam limit
         let cfg = Self.readConfig(weightsURL)                 // per-model DiT shape (mini / 2.0 / turbo / 2.1)
-        let weights = try Self.loadCheckpoint(weightsURL)
-        let condPrefix = "conditioner.main_image_encoder.model."
-        var dw: [String: MLXArray] = [:], vw: [String: MLXArray] = [:], nw: [String: MLXArray] = [:]
-        for (k, v) in weights {
-            let w = v.dtype == dtype ? v : v.asType(dtype)
-            if k.hasPrefix("model.") { dw[String(k.dropFirst(6))] = w }
-            else if k.hasPrefix("vae.") { vw[String(k.dropFirst(4))] = w }
-            else if k.hasPrefix(condPrefix) { nw[String(k.dropFirst(condPrefix.count))] = w }
-        }
         let bits = (quantize == 4 || quantize == 8) ? quantize : 4, group = 64
-        if quantize == 4 || quantize == 8 {
-            let skip = cfg?.plain == nil
-                ? ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"]
-                : ["x_embedder", "t_embedder", "final_layer", "norm", "gate"]
-            dw = Self.quantizeWeights(dw, bits: quantize, group: group, skip: skip)
-            nw = Self.quantizeWeights(nw, bits: quantize, group: group, skip: ["embeddings"])
-            eval(Array(dw.values)); eval(Array(nw.values))   // materialize the packed 4-bit, drop fp16
+        let cacheURL = Self.packedCacheURL(weightsURL: weightsURL, adapterURL: adapterURL, quantize: quantize)
+        var dw: [String: MLXArray] = [:], vw: [String: MLXArray] = [:], nw: [String: MLXArray] = [:]
+
+        if let cacheURL, Self.isCacheFresh(cacheURL, weightsURL: weightsURL, adapterURL: adapterURL),
+           let cached = try? loadArrays(url: cacheURL), !cached.isEmpty {
+            for (k, v) in cached {
+                if k.hasPrefix("model.") { dw[String(k.dropFirst(6))] = v }
+                else if k.hasPrefix("dino.") { nw[String(k.dropFirst(5))] = v }
+            }
+            let vaeWeights = try Self.loadVAEOnly(weightsURL)
+            for (k, v) in vaeWeights {
+                let w = v.dtype == dtype ? v : v.asType(dtype)
+                if k.hasPrefix("vae.") { vw[String(k.dropFirst(4))] = w }
+            }
         }
+
+        if dw.isEmpty || vw.isEmpty || nw.isEmpty {
+            dw.removeAll(); vw.removeAll(); nw.removeAll()
+            let weights = try Self.loadCheckpoint(weightsURL)
+            let condPrefix = "conditioner.main_image_encoder.model."
+            for (k, v) in weights {
+                let w = v.dtype == dtype ? v : v.asType(dtype)
+                if k.hasPrefix("model.") { dw[String(k.dropFirst(6))] = w }
+                else if k.hasPrefix("vae.") { vw[String(k.dropFirst(4))] = w }
+                else if k.hasPrefix(condPrefix) { nw[String(k.dropFirst(condPrefix.count))] = w }
+            }
+            if let adapterURL {
+                dw = try SMDShapeAdapter.fuse(weights: dw, adapterURL: adapterURL)
+            }
+            if quantize == 4 || quantize == 8 {
+                let skip = cfg?.plain == nil
+                    ? ["latent_in", "time_in", "cond_in", "guidance_in", "final_layer", "x_embedder"]
+                    : ["x_embedder", "t_embedder", "final_layer", "norm", "gate"]
+                dw = Self.quantizeWeights(dw, bits: quantize, group: group, skip: skip)
+                nw = Self.quantizeWeights(nw, bits: quantize, group: group, skip: ["embeddings"])
+                eval(Array(dw.values)); eval(Array(nw.values))   // materialize the packed weights, drop fp16
+            }
+            if let cacheURL {
+                Self.writePackedCache(dw: dw, nw: nw, to: cacheURL)
+            }
+        }
+        self.isSMD = adapterURL != nil
         if let plain = cfg?.plain {
             self.dit = nil
             self.plain = DiTPlain(weights: dw, heads: plain.heads, hidden: plain.hidden,
@@ -79,6 +105,65 @@ public final class ShapeGenerator {
         let plain: PlainSpec?
         let dinoLayers: Int
         let dinoHeads: Int
+    }
+
+    /// Sibling cache path for fused/quantized DiT + DINO weights so cold loads skip
+    /// re-quantizing or re-fusing multi-GB checkpoints. Returns nil for unquantized base models.
+    public static func packedCacheURL(weightsURL: URL, adapterURL: URL?, quantize: Int) -> URL? {
+        guard quantize == 4 || quantize == 8 || adapterURL != nil else { return nil }
+        let stem = weightsURL.deletingPathExtension().lastPathComponent
+        let adapterTag = adapterURL != nil ? ".smd" : ""
+        let quantTag = (quantize == 4 || quantize == 8) ? ".q\(quantize)" : ".fp16"
+        return weightsURL.deletingLastPathComponent()
+            .appendingPathComponent("\(stem)\(adapterTag)\(quantTag).cache.safetensors")
+    }
+
+    static func isCacheFresh(_ cacheURL: URL, weightsURL: URL, adapterURL: URL?) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: cacheURL.path),
+              let cacheDate = (try? fm.attributesOfItem(atPath: cacheURL.path)[.modificationDate]) as? Date,
+              let baseDate = (try? fm.attributesOfItem(atPath: weightsURL.path)[.modificationDate]) as? Date,
+              cacheDate >= baseDate else {
+            return false
+        }
+        if let adapterURL,
+           let adapterDate = (try? fm.attributesOfItem(atPath: adapterURL.path)[.modificationDate]) as? Date,
+           cacheDate < adapterDate {
+            return false
+        }
+        return true
+    }
+
+    static func writePackedCache(dw: [String: MLXArray], nw: [String: MLXArray], to url: URL) {
+        var bundle: [String: MLXArray] = [:]
+        bundle.reserveCapacity(dw.count + nw.count)
+        for (k, v) in dw { bundle["model.\(k)"] = v }
+        for (k, v) in nw { bundle["dino.\(k)"] = v }
+        let tmp = url.appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: tmp)
+        do {
+            try save(arrays: bundle, url: tmp)
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: tmp, to: url)
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
+    /// Load only VAE weights when DiT + DINO came from the packed cache.
+    static func loadVAEOnly(_ weightsURL: URL) throws -> [String: MLXArray] {
+        let dir = weightsURL.deletingLastPathComponent()
+        let vaeFile = dir.appendingPathComponent("vae.safetensors")
+        if FileManager.default.fileExists(atPath: vaeFile.path) {
+            let arrays = try loadArrays(url: vaeFile)
+            var out: [String: MLXArray] = [:]
+            for (key, value) in arrays {
+                guard let mapped = Shape21Layout.storageKey(file: "vae.safetensors", tensor: key) else { continue }
+                out[mapped] = value
+            }
+            return out
+        }
+        return try loadArrays(url: weightsURL)
     }
 
     /// One combined safetensors, or the split 2.1 bundle (dit + vae + image encoder)
@@ -156,7 +241,8 @@ public final class ShapeGenerator {
 
     /// Full on-device pipeline: photo -> watertight mesh.
     /// `isCancelled` is polled per denoise step and at each stage boundary; returns nil if it fires.
-    public func generate(image: CGImage, steps: Int = 30, guidance: Float = 5.0,
+    public func generate(image: CGImage, extraImages: [CGImage] = [],
+                         steps: Int = 30, guidance: Float = 5.0,
                          seed: UInt64 = 0, resolution: Int = 256, octree: Bool = true,
                          isCancelled: () -> Bool = { false },
                          onPreview: ((Mesh) -> Void)? = nil,
@@ -164,9 +250,27 @@ public final class ShapeGenerator {
         guard let pix = Preprocess.dinoPixels(cgImage: image) else { return nil }
         if isCancelled() { return nil }
         onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
-        // Turbo/distilled models embed guidance and skip CFG → conditional embedding only.
-        let embed = dino(pix)
-        let cond = guidanceEmbed ? embed : concatenated([embed, dino.unconditional(1)], axis: 0)
+        // Multi-view conditioning: encode primary + any extra views (side/back) and
+        // concatenate their token sequences along axis 1 for cross-attention.
+        var viewEmbeds = [dino(pix)]
+        for extra in extraImages {
+            if isCancelled() { return nil }
+            if let epix = Preprocess.dinoPixels(cgImage: extra) {
+                viewEmbeds.append(dino(epix))
+            }
+        }
+        let embed = viewEmbeds.count == 1 ? viewEmbeds[0] : concatenated(viewEmbeds, axis: 1)
+        // Turbo/distilled and SMD models skip external CFG → conditional embedding only.
+        let cond: MLXArray
+        if guidanceEmbed || isSMD {
+            cond = embed
+        } else {
+            let uncondSingle = dino.unconditional(1)
+            let uncond = viewEmbeds.count == 1
+                ? uncondSingle
+                : concatenated(Array(repeating: uncondSingle, count: viewEmbeds.count), axis: 1)
+            cond = concatenated([embed, uncond], axis: 0)
+        }
         eval(cond)
         if isCancelled() { return nil }
 
@@ -179,13 +283,12 @@ public final class ShapeGenerator {
             return nil
         }
         let noise = Sampler.noise(numLatents: numLatents, seed: seed)
-        let sigmas = guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
+        let effectiveSteps = isSMD ? SMDShapeSchedule.steps.count : steps
         // Decode a coarse preview from the in-progress latent at a few steps (a meshable
         // surface emerges partway through denoising; earlier steps are skipped when empty).
         let previewSteps: Set<Int> = onPreview == nil ? []
-            : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(steps) * Float($0)).rounded()) })
-        let lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
-                               guidanceEmbed: guidanceEmbed, isCancelled: isCancelled) { i, n, curLat in
+            : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(effectiveSteps) * Float($0)).rounded()) })
+        let stepCallback: (Int, Int, MLXArray) -> Void = { i, n, curLat in
             onProgress?(.init(stage: "Denoising (\(i)/\(n))", fraction: 0.1 + 0.6 * Float(i) / Float(n)))
             if previewSteps.contains(i), let onPreview {
                 let g = pipe.gridSDFOctree(latents: curLat, resolution: 48)
@@ -193,6 +296,16 @@ public final class ShapeGenerator {
                 MLX.Memory.clearCache()
                 if !m.vertices.isEmpty && !m.faces.isEmpty { onPreview(m) }
             }
+        }
+        let lat: MLXArray
+        if isSMD {
+            lat = pipe.denoiseSMD(cond: cond, noise: noise, isCancelled: isCancelled,
+                                  progress: stepCallback)
+        } else {
+            let sigmas = guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
+            lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
+                               guidanceEmbed: guidanceEmbed, isCancelled: isCancelled,
+                               progress: stepCallback)
         }
         eval(lat); MLX.Memory.clearCache()        // release the 30-step denoise buffers before decode
         if isCancelled() { return nil }

@@ -12,18 +12,21 @@ final class DenoiseStep: @unchecked Sendable {
 /// octree). All tensor math is MLX; only the per-level octree index bookkeeping is host-side.
 public struct Pipeline {
     let guidanceEmbed: Bool
+    let plain: DiTPlain?
     /// One denoiser forward. The fourth argument is the guidance token for distilled models.
     let forward: (MLXArray, MLXArray, MLXArray, MLXArray?) -> MLXArray
     let vae: VAE
 
     public init(dit: DiT, vae: VAE) {
         self.guidanceEmbed = dit.guidanceEmbed
+        self.plain = nil
         self.forward = { dit($0, $1, $2, guidance: $3) }
         self.vae = vae
     }
 
     public init(plain: DiTPlain, vae: VAE) {
         self.guidanceEmbed = plain.guidanceEmbed
+        self.plain = plain
         self.forward = { plain($0, $1, $2, guidance: $3) }
         self.vae = vae
     }
@@ -45,8 +48,22 @@ public struct Pipeline {
         // ships the Metal SDPA kernels; this is the wall-time lever, not a newer tree.
         let step = forward
         let guided = guidance
+        // Precompute static cross-attention K/V once for DiTPlain across all steps.
+        let cachedPlainKV: [(k: MLXArray, v: MLXArray)]? = plain.map { p in
+            let kv = p.precomputeCrossKV(cond)
+            eval(kv.flatMap { [$0.k, $0.v] })
+            return kv
+        }
+        let plainModel = plain
         // Box the step so the @Sendable compile closure does not capture the denoiser.
         let boxed = DenoiseStep { lat, sigma, cond in
+            if let plainModel, let cachedPlainKV {
+                let vv = plainModel(concatenated([lat, lat], axis: 0),
+                                    concatenated([sigma, sigma], axis: 0),
+                                    cond, guidance: nil, cachedKV: cachedPlainKV)
+                let vp = split(vv, parts: 2, axis: 0)
+                return vp[1] + guided * (vp[0] - vp[1])
+            }
             if guidanceEmbed {
                 return step(lat, sigma, cond, MLXArray([guided]))
             }
@@ -67,6 +84,41 @@ public struct Pipeline {
             lat = lat + dt * v
             eval(lat)
             progress?(i + 1, S, lat)
+        }
+        return lat
+    }
+
+    /// 4-step SMD student Euler loop (no external CFG, no embedded guidance).
+    /// Matches `zjwfufu/SMD-Hunyuan3D-2.1-Shape`: scales initial noise by `sigmas[0]` (0.999),
+    /// passes native Hunyuan time `1 - sigma`, and updates `lat += (sigma - nextSigma) * v`.
+    public func denoiseSMD(cond: MLXArray, noise: MLXArray,
+                           isCancelled: () -> Bool = { false },
+                           progress: ((Int, Int, MLXArray) -> Void)? = nil) -> MLXArray {
+        let steps = SMDShapeSchedule.steps
+        let total = steps.count
+        var lat = (noise.asType(.float32) * SMDShapeSchedule.initialNoiseScale).asType(noise.dtype)
+        let stepFn = forward
+        let cachedPlainKV: [(k: MLXArray, v: MLXArray)]? = plain.map { p in
+            let kv = p.precomputeCrossKV(cond)
+            eval(kv.flatMap { [$0.k, $0.v] })
+            return kv
+        }
+        let plainModel = plain
+        let boxed = DenoiseStep { lat, time, cond in
+            if let plainModel, let cachedPlainKV {
+                return plainModel(lat, time, cond, guidance: nil, cachedKV: cachedPlainKV)
+            }
+            return stepFn(lat, time, cond, nil)
+        }
+        let velocity = compile { (lat: MLXArray, time: MLXArray, cond: MLXArray) -> MLXArray in
+            boxed.call(lat, time, cond)
+        }
+        for (i, step) in steps.enumerated() {
+            if isCancelled() { break }
+            let v = velocity(lat, MLXArray([step.time]), cond)
+            lat = lat + step.stepSize * v
+            eval(lat)
+            progress?(i + 1, total, lat)
         }
         return lat
     }
@@ -117,7 +169,7 @@ public struct Pipeline {
     /// Bit-for-bit the same algorithm as hy3dmlx query_grid_octree; only geoDecoder hits MLX.
     public func gridSDFOctree(latents: MLXArray, resolution R: Int = 256, bound: Float = 1.01,
                               minResolution: Int = 63, mcLevel: Float = 0.0,
-                              numChunks: Int = 8000) -> MLXArray {
+                              numChunks: Int = 32768) -> MLXArray {
         let kv = vae.decode(latents / vae.scaleFactor); eval(kv)
         let bmin = -bound, bsize = 2 * bound
         var resList: [Int] = []
@@ -179,42 +231,70 @@ public struct Pipeline {
     }
 
     /// Cells bracketing the iso-surface: sign change vs a 6-neighbor, or |value+alpha| < 0.95.
-    /// NaN cells (inactive from a prior level) are excluded. Mirrors _near_surface_mask.
+    /// NaN cells (inactive from a prior level) are excluded. Parallelized per X-slice for
+    /// bit-identical results across all CPU cores.
     static func nearSurfaceMask(_ g: [Float], _ n: Int, _ alpha: Float) -> [Bool] {
         @inline(__always) func id(_ i: Int, _ j: Int, _ k: Int) -> Int { (i * n + j) * n + k }
         @inline(__always) func sgn(_ v: Float) -> Float { let x = v + alpha; return x > 0 ? 1 : (x < 0 ? -1 : 0) }
         var near = [Bool](repeating: false, count: n * n * n)
-        for t in 0 ..< n * n * n {                                       // |value| < 0.95
-            let v = g[t]; if !v.isNaN && abs(v + alpha) < 0.95 { near[t] = true }
-        }
-        for i in 0 ..< n {                                              // sign changes along each axis
-            for j in 0 ..< n {
-                for k in 0 ..< n {
-                    let a = g[id(i, j, k)]; if a.isNaN { continue }
-                    let sa = sgn(a)
-                    if i + 1 < n { let b = g[id(i + 1, j, k)]; if !b.isNaN && sa != sgn(b) { near[id(i, j, k)] = true; near[id(i + 1, j, k)] = true } }
-                    if j + 1 < n { let b = g[id(i, j + 1, k)]; if !b.isNaN && sa != sgn(b) { near[id(i, j, k)] = true; near[id(i, j + 1, k)] = true } }
-                    if k + 1 < n { let b = g[id(i, j, k + 1)]; if !b.isNaN && sa != sgn(b) { near[id(i, j, k)] = true; near[id(i, j, k + 1)] = true } }
+        near.withUnsafeMutableBufferPointer { nearBuf in
+            let nearPtr = nearBuf.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: n) { i in
+                let iBase = i * n
+                for j in 0 ..< n {
+                    let ijBase = (iBase + j) * n
+                    for k in 0 ..< n {
+                        let idx = ijBase + k
+                        let a = g[idx]
+                        if a.isNaN { continue }
+                        if abs(a + alpha) < 0.95 {
+                            nearPtr[idx] = true
+                            continue
+                        }
+                        let sa = sgn(a)
+                        if i > 0 { let b = g[id(i - 1, j, k)]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                        if i + 1 < n { let b = g[id(i + 1, j, k)]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                        if j > 0 { let b = g[id(i, j - 1, k)]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                        if j + 1 < n { let b = g[id(i, j + 1, k)]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                        if k > 0 { let b = g[idx - 1]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                        if k + 1 < n { let b = g[idx + 1]; if !b.isNaN && sa != sgn(b) { nearPtr[idx] = true; continue } }
+                    }
                 }
             }
         }
-        for t in 0 ..< n * n * n where g[t].isNaN { near[t] = false }    // near &= valid
         return near
     }
 
     /// Binary dilation with a full 3x3x3 structuring element (26-neighbourhood + self).
+    /// Gather-based per X-slice so it parallelizes cleanly with zero write contention.
     static func dilate(_ m: [Bool], _ n: Int) -> [Bool] {
-        @inline(__always) func id(_ i: Int, _ j: Int, _ k: Int) -> Int { (i * n + j) * n + k }
         var out = [Bool](repeating: false, count: n * n * n)
-        for i in 0 ..< n {
-            for j in 0 ..< n {
-                for k in 0 ..< n where m[id(i, j, k)] {
-                    for di in -1 ... 1 where i + di >= 0 && i + di < n {
-                        for dj in -1 ... 1 where j + dj >= 0 && j + dj < n {
-                            for dk in -1 ... 1 where k + dk >= 0 && k + dk < n {
-                                out[id(i + di, j + dj, k + dk)] = true
+        out.withUnsafeMutableBufferPointer { outBuf in
+            let outPtr = outBuf.baseAddress!
+            DispatchQueue.concurrentPerform(iterations: n) { i in
+                let iMin = max(0, i - 1), iMax = min(n - 1, i + 1)
+                let iBase = i * n
+                for j in 0 ..< n {
+                    let jMin = max(0, j - 1), jMax = min(n - 1, j + 1)
+                    let ijBase = (iBase + j) * n
+                    for k in 0 ..< n {
+                        if m[ijBase + k] {
+                            outPtr[ijBase + k] = true
+                            continue
+                        }
+                        let kMin = max(0, k - 1), kMax = min(n - 1, k + 1)
+                        var hit = false
+                        outer: for ni in iMin ... iMax {
+                            let niBase = ni * n
+                            for nj in jMin ... jMax {
+                                let nijBase = (niBase + nj) * n
+                                for nk in kMin ... kMax where m[nijBase + nk] {
+                                    hit = true
+                                    break outer
+                                }
                             }
                         }
+                        if hit { outPtr[ijBase + k] = true }
                     }
                 }
             }

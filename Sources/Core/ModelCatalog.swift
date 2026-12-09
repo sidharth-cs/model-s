@@ -5,6 +5,7 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case shapeSmall = "shape-small"
     case shapeLarge = "shape-large"
     case shape21 = "shape-21"
+    case shape21SMD = "shape-21-smd"
     case paintSmall = "paint-small"
     case paintLarge = "paint-large"
 
@@ -13,9 +14,17 @@ enum ModelID: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     /// Directory name under `Application Support/Modelr/models/` (§2.3).
     var slug: String { rawValue }
 
+    /// Adapter models depend on an installed base checkpoint.
+    var baseModel: ModelID? {
+        switch self {
+        case .shape21SMD: return .shape21
+        default: return nil
+        }
+    }
+
     var kind: EngineKind {
         switch self {
-        case .shapeSmall, .shapeLarge, .shape21: return .shape
+        case .shapeSmall, .shapeLarge, .shape21, .shape21SMD: return .shape
         case .paintSmall, .paintLarge: return .paint
         }
     }
@@ -108,6 +117,16 @@ enum ModelCatalog {
                             sha256: "4444711b3739806fb3755b0a5cf7e11e56922a6f862b147ef814d858e075624c"),
                 CatalogFile(path: "image_encoder.safetensors", bytes: 608_791_514,
                             sha256: "a15bafe34efdd009f950d3a1f08c89f37c57c41ebc06bf396e0b46e682380369"),
+            ]),
+        CatalogModel(
+            id: .shape21SMD,
+            displayName: "Shape · 2.1 SMD",
+            detail: "Hunyuan3D 2.1 · 4-step SMD adapter · requires Shape 2.1",
+            repo: "zjwfufu/SMD-Hunyuan3D-2.1-Shape",
+            revision: "4dbc1aab4bdd85a86910f0aef311aabdafec6a70",
+            files: [
+                CatalogFile(path: "lora/lora.safetensors", bytes: 526_987_400,
+                            sha256: "34b0a76befebebc1cda761e814aba56f6607f0f1e09d00c1df10227f7264b24f"),
             ]),
         CatalogModel(
             id: .paintSmall,

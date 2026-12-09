@@ -39,25 +39,44 @@ enum ModelChoice {
         return hits.count == 1 ? hits[0] : nil
     }
 
+    private static func isReady(_ id: ModelID, installed: Set<ModelID>) -> Bool {
+        guard installed.contains(id) else { return false }
+        if let base = id.baseModel {
+            return installed.contains(base)
+        }
+        return true
+    }
+
     private static func resolve(kind: EngineKind, explicit: ModelID?, storedWasSet: Bool,
                                 installed: Set<ModelID>, preferred: ModelID?,
                                 noun: String) -> Decision {
         let slots = ModelID.allCases.filter { $0.kind == kind }
         if storedWasSet, let explicit, explicit.kind == kind {
-            if installed.contains(explicit) {
+            if isReady(explicit, installed: installed) {
                 return .run(explicit, persist: false)
             }
-            if let other = slots.first(where: { $0 != explicit && installed.contains($0) }) {
+            let other = slots.first(where: { $0 != explicit && isReady($0, installed: installed) })
+            if installed.contains(explicit), let base = explicit.baseModel, !installed.contains(base) {
+                if let other {
+                    return .unavailable(
+                        message: "\(label(explicit)) requires \(label(base)). Switch to \(label(other)) or install \(label(base)).",
+                        openManager: false)
+                }
+                return .unavailable(
+                    message: "\(label(explicit)) requires \(label(base)). Install \(label(base)) in Models.",
+                    openManager: true)
+            }
+            if let other {
                 return .unavailable(
                     message: "\(label(explicit)) \(noun) model isn't installed. Switch to \(label(other)) or install it.",
                     openManager: false)
             }
             return .unavailable(message: "No \(noun) model is installed.", openManager: true)
         }
-        if let preferred, preferred.kind == kind, installed.contains(preferred) {
+        if let preferred, preferred.kind == kind, isReady(preferred, installed: installed) {
             return .run(preferred, persist: true)
         }
-        if let first = slots.first(where: { installed.contains($0) }) {
+        if let first = slots.first(where: { isReady($0, installed: installed) }) {
             return .run(first, persist: true)
         }
         return .unavailable(message: "No \(noun) model is installed.", openManager: true)
@@ -68,6 +87,7 @@ enum ModelChoice {
         case .shapeSmall: return ShapeModel.small.label
         case .shapeLarge: return ShapeModel.large.label
         case .shape21: return ShapeModel.v21.label
+        case .shape21SMD: return ShapeModel.v21smd.label
         case .paintSmall: return PaintModel.small.label
         case .paintLarge: return PaintModel.large.label
         }

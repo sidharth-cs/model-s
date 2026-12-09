@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// A native macOS slider (NSSlider) with one tick mark per stop that snaps to ticks.
 struct SteppedSlider: NSViewRepresentable {
@@ -44,6 +45,7 @@ struct SteppedSlider: NSViewRepresentable {
 /// quantization/seed) in advanced mode. Per DESIGN.md §5.
 struct ModelSettingsPopover: View {
     @Environment(ProjectStore.self) private var store
+    @Environment(AppRuntime.self) private var runtime
     let projectID: Project.ID
 
     private var project: Project? { store.project(projectID) }
@@ -61,12 +63,91 @@ struct ModelSettingsPopover: View {
 
                 Divider()
 
+                extraViewsRow(project)
+
+                if TrellisEngine.isAvailable {
+                    Divider()
+                    trellisRow(project)
+                }
+
+                Divider()
+
                 Toggle("Advanced mode", isOn: advancedBinding.animation(.snappy(duration: 0.2)))
                     .toggleStyle(.switch)
             }
         }
         .padding(16)
         .frame(width: 320)
+    }
+
+    // MARK: multi-view conditioning & TRELLIS.2
+
+    @ViewBuilder
+    private func extraViewsRow(_ p: Project) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Extra views").fontWeight(.semibold)
+                Spacer()
+                if !p.extraImageNames.isEmpty {
+                    Text("\(p.extraImageNames.count) added")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Clear") { store.clearExtraImages(for: projectID) }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                }
+                Button("Add…") { pickExtraViews() }
+                    .font(.caption)
+            }
+            Text("Optional side/back photos for multi-view 3D conditioning")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func pickExtraViews() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        panel.title = "Add Side / Back Reference Views"
+        if panel.runModal() == .OK {
+            store.addExtraImages(fromURLs: panel.urls, for: projectID)
+        }
+    }
+
+    @ViewBuilder
+    private func trellisRow(_ p: Project) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("TRELLIS.2 (O-Voxel)").fontWeight(.semibold)
+                Spacer()
+                if runtime.trellisRunningProject == projectID {
+                    Button("Stop", role: .destructive) { runtime.cancelTrellis2() }
+                        .font(.caption)
+                } else {
+                    Button("Run GLB") { runtime.runTrellis2(for: projectID) }
+                        .font(.caption)
+                        .disabled(runtime.trellisRunningProject != nil || store.imageURL(for: p) == nil)
+                }
+            }
+            if let glb = runtime.trellisLastOutputGLB[projectID] {
+                HStack {
+                    Text(glb.lastPathComponent).font(.caption2).foregroundStyle(.green).lineLimit(1)
+                    Spacer()
+                    Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([glb]) }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                }
+            } else if let status = runtime.trellisStatus, runtime.trellisRunningProject == projectID {
+                Text(status).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            } else {
+                Text("Uses local trellis-mac O-Voxel engine (best for thin shells & glass)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
     }
 
     // MARK: model picker (both modes)
@@ -107,11 +188,21 @@ struct ModelSettingsPopover: View {
         steppedRow(title: "Weights", value: p.quantization.label, detail: p.quantization.detail,
                    index: quantIndex, count: Quantization.ordered.count, low: "Smaller", high: "Best")
         Divider()
-        valueRow(title: "Denoise steps", value: "\(p.steps)", binding: stepsBinding, range: 4...60,
-                 detail: "More steps = finer shape, slower")
-        Divider()
-        valueRow(title: "Guidance", value: String(format: "%.1f", p.guidance), binding: guidanceBinding,
-                 range: 0...10, detail: "Prompt adherence (CFG)")
+        if p.shapeModel == .v21smd {
+            HStack {
+                Text("Schedule").fontWeight(.semibold)
+                Spacer()
+                Text("4 steps · no CFG").foregroundStyle(.secondary)
+            }
+            Text("SMD uses its fixed 4-step student schedule without external CFG")
+                .font(.caption).foregroundStyle(.tertiary)
+        } else {
+            valueRow(title: "Denoise steps", value: "\(p.steps)", binding: stepsBinding, range: 4...60,
+                     detail: "More steps = finer shape, slower")
+            Divider()
+            valueRow(title: "Guidance", value: String(format: "%.1f", p.guidance), binding: guidanceBinding,
+                     range: 0...10, detail: "Prompt adherence (CFG)")
+        }
         Divider()
         steppedRow(title: "Resolution", value: "\(p.octree)", detail: "Mesh grid — finer = denser mesh",
                    index: octreeIndex, count: QualityPreset.octreeStops.count, low: "Coarse", high: "Fine")

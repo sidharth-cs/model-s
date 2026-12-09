@@ -196,10 +196,10 @@ enum SmokeRunner {
         }
         let dest = outDir.appendingPathComponent("modelr-\(modelChoice)-painted.glb")
         switch content {
-        case .pbrMesh(let mesh, let albedo, let mr):
+        case .pbrMesh(let mesh, let albedo, let mr, _, _):
             try MeshExporter.export(meshURL: mesh, texture: albedo, metallicRoughness: mr,
                                     format: .glb, to: dest)
-        case .texturedMesh(let mesh, let tex):
+        case .texturedMesh(let mesh, let tex, _, _):
             try MeshExporter.export(meshURL: mesh, texture: tex, format: .glb, to: dest)
         case .mesh, .points:
             throw fail("viewer content is untextured after paint — expected a textured mesh")

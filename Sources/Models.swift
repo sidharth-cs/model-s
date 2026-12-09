@@ -3,7 +3,7 @@ import Foundation
 /// The shape checkpoint to generate with (DESIGN.md §2): Small = 2mini (0.6B,
 /// 30-step CFG), Large = 2.0-turbo (1.1B distilled, 8-step consistency).
 enum ShapeModel: String, CaseIterable, Identifiable {
-    case small, large, v21
+    case small, large, v21, v21smd
 
     var id: String { rawValue }
 
@@ -12,6 +12,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case .small: return "Small"
         case .large: return "Large"
         case .v21: return "2.1"
+        case .v21smd: return "2.1 SMD"
         }
     }
 
@@ -20,6 +21,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case .small: return "2mini · 0.6B · fastest"
         case .large: return "2.0 turbo · 1.1B · distilled"
         case .v21: return "2.1 · 3.3B MoE · best detail"
+        case .v21smd: return "2.1 · 4-step SMD · no CFG"
         }
     }
 
@@ -28,6 +30,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case .small: return .shapeSmall
         case .large: return .shapeLarge
         case .v21: return .shape21
+        case .v21smd: return .shape21SMD
         }
     }
 
@@ -36,15 +39,17 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case .shapeSmall: self = .small
         case .shapeLarge: self = .large
         case .shape21: self = .v21
+        case .shape21SMD: self = .v21smd
         default: return nil
         }
     }
 
-    /// Distilled (turbo) checkpoints run a consistency schedule in far fewer steps.
+    /// Distilled (turbo / SMD) checkpoints run in far fewer steps.
     var defaultSteps: Int {
         switch self {
         case .small, .v21: return 30
         case .large: return 8
+        case .v21smd: return 4
         }
     }
 
@@ -55,6 +60,7 @@ enum ShapeModel: String, CaseIterable, Identifiable {
         case "small", "mini", "miniTurbo": self = .small
         case "large", "standard", "standardTurbo": self = .large
         case "v21": self = .v21
+        case "v21smd": self = .v21smd
         default: self = .small
         }
     }
@@ -160,6 +166,7 @@ enum QualityPreset: String, CaseIterable, Identifiable {
         switch model {
         case .small, .v21: return [12, 20, 30, 40, 50][index]
         case .large: return [4, 6, 8, 10, 12][index]
+        case .v21smd: return 4
         }
     }
 
@@ -211,6 +218,7 @@ enum PaintQuality: String, CaseIterable, Identifiable {
     var res: Int {
         switch self {
         case .fast: return 384
+        case .max:  return 768
         default:    return 512
         }
     }
@@ -264,6 +272,10 @@ struct PaintSettings {
     /// nil = a fresh random seed per run (the resolved value is recorded on the
     /// paint Generation). Passed through to the pipeline's seeded initial noise.
     let seed: UInt64?
+    /// Pre-paint illumination flattening (removes baked shadows/glare from reference photo).
+    var delight: Bool = false
+    /// 8-view oblique camera rig (±30° elevation) for PBR painting.
+    var obliqueViews: Bool = false
 }
 
 /// Whether a saved version is an untextured shape or a textured paint result.
@@ -299,6 +311,9 @@ struct Project: Identifiable, Codable, Hashable {
     var paintFacesRaw: Int?
     var paintSeedRaw: UInt64?
     var paintQuantRaw: String?
+    var paintDelightRaw: Bool?
+    var paintObliqueRaw: Bool?
+    var extraImageNamesRaw: [String]?
 
     init(id: UUID = UUID(), name: String, createdAt: Date = Date()) {
         self.id = id
@@ -368,12 +383,15 @@ struct Project: Identifiable, Codable, Hashable {
     /// Effective run parameters from the current mode (normal preset or advanced fields).
     var resolvedSettings: RunSettings {
         if advancedMode {
-            return RunSettings(model: shapeModel, quant: quantization, steps: steps,
-                               guidance: guidance, octree: octree, seed: seed)
+            let effectiveSteps = shapeModel == .v21smd ? 4 : steps
+            let effectiveGuidance = shapeModel == .v21smd ? 0.0 : guidance
+            return RunSettings(model: shapeModel, quant: quantization, steps: effectiveSteps,
+                               guidance: effectiveGuidance, octree: octree, seed: seed)
         }
         let p = quality
+        let effectiveGuidance = shapeModel == .v21smd ? 0.0 : 5.0
         return RunSettings(model: shapeModel, quant: .int8, steps: p.steps(for: shapeModel),
-                           guidance: 5.0, octree: p.octree, seed: nil)
+                           guidance: effectiveGuidance, octree: p.octree, seed: nil)
     }
 
     // MARK: paint config
@@ -417,16 +435,30 @@ struct Project: Identifiable, Codable, Hashable {
         get { paintQuantRaw.flatMap(Quantization.init(rawValue:)) ?? .int8 }
         set { paintQuantRaw = newValue.rawValue }
     }
+    var paintDelight: Bool {
+        get { paintDelightRaw ?? false }
+        set { paintDelightRaw = newValue }
+    }
+    var paintOblique: Bool {
+        get { paintObliqueRaw ?? false }
+        set { paintObliqueRaw = newValue }
+    }
+    var extraImageNames: [String] {
+        get { extraImageNamesRaw ?? [] }
+        set { extraImageNamesRaw = newValue }
+    }
 
     var resolvedPaintSettings: PaintSettings {
         if paintAdvanced {
             return PaintSettings(model: paintModel, res: paintRes, steps: paintSteps,
                                  tex: paintTex, superres: paintSuperres, faces: paintFaces,
-                                 quant: paintQuant, seed: paintSeed)
+                                 quant: paintQuant, seed: paintSeed,
+                                 delight: paintDelight, obliqueViews: paintOblique)
         }
         let q = paintQuality
         return PaintSettings(model: paintModel, res: q.res, steps: q.steps, tex: q.tex,
-                             superres: q.superres, faces: q.faces, quant: paintQuant, seed: nil)
+                             superres: q.superres, faces: q.faces, quant: paintQuant, seed: nil,
+                             delight: paintDelight, obliqueViews: paintOblique)
     }
 }
 
@@ -449,6 +481,8 @@ struct Generation: Identifiable, Codable, Hashable {
     var paintedMeshFileName: String? = nil    // (legacy) textured .tmesh
     var paintedTextureFileName: String? = nil // for a paint version: the baked albedo/base-color
     var paintedMRFileName: String? = nil      // for a PBR version: the metallic-roughness map
+    var paintedNormalFileName: String? = nil  // high-poly → low-poly baked tangent-space normal map
+    var paintedAOFileName: String? = nil      // high-poly → low-poly baked ambient occlusion map
     var kindRaw: String? = nil          // shape (default) or paint
     var sourceShapeID: UUID? = nil      // for a paint version: the shape it textured
     var paintModelRaw: String? = nil

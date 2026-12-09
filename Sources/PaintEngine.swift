@@ -21,8 +21,10 @@ final class PaintEngine {
     /// 2.0 RGB (Color) paint. `viewsDir` is where streamed preview grids are written
     /// (the caller cleans them up). `seed` is the resolved concrete seed for this run.
     @discardableResult
-    func paint(meshURL: URL, imageURL: URL, output: URL, texture: URL, weightsRoot: URL,
-               res: Int, steps: Int, tex: Int, superres: Bool, quantize: Int, seed: UInt64, viewsDir: URL,
+    func paint(meshURL: URL, highPolyMeshURL: URL? = nil, imageURL: URL, output: URL, texture: URL,
+               normalTexture: URL? = nil, aoTexture: URL? = nil, weightsRoot: URL,
+               res: Int, steps: Int, tex: Int, superres: Bool, quantize: Int,
+               delight: Bool = false, seed: UInt64, viewsDir: URL,
                onProgress: @escaping (String, Double?) -> Void,
                onViews: @escaping (URL) -> Void,
                onFinish: @escaping (GenerationOutcome) -> Void) -> Run {
@@ -35,14 +37,22 @@ final class PaintEngine {
             }
             let pipe = self.residentPipe(weightsRoot: weightsRoot, res: res, steps: steps,
                                           tex: tex, superres: superres, quantize: quantize,
-                                          onProgress: onProgress)
+                                          obliqueViews: false, onProgress: onProgress)
             if run.cancelled { onFinish(.failure("Cancelled")); return }
+
+            var effectiveImageURL = imageURL
+            if delight {
+                let delighted = viewsDir.appendingPathComponent("delighted_ref.png")
+                if ImageDelighter.delight(imageURL: imageURL, to: delighted) {
+                    effectiveImageURL = delighted
+                }
+            }
 
             var viewIdx = 0
             let result: PaintResult?
             do {
                 result = try pipe.paintRGB(
-                    mesh: loaded, imagePath: imageURL.path, guidance: 2.0, seed: seed,
+                    mesh: loaded, imagePath: effectiveImageURL.path, guidance: 2.0, seed: seed,
                     onProgress: { stage, frac in onProgress(stage, Double(frac)) },
                     isCancelled: { run.cancelled },
                     onViews: { data in
@@ -63,9 +73,18 @@ final class PaintEngine {
                 try PaintMeshWriter.write(vertices: result.vertices, faces: result.faces,
                                           uvs: result.uvs, to: output)
                 try result.albedoPNG.write(to: texture)
+                if let highPolyMeshURL, let normalTexture, let aoTexture, !run.cancelled {
+                    let bakeRes = tex >= 4096 ? 2048 : 1024
+                    DetailMapBaker.bakeToFiles(highPolyURL: highPolyMeshURL,
+                                               lowVerts: result.vertices, lowFaces: result.faces,
+                                               lowUVs: result.uvs, albedoPNG: result.albedoPNG,
+                                               resolution: bakeRes,
+                                               normalURL: normalTexture, aoURL: aoTexture)
+                }
                 if run.cancelled {                                // closed the post-write cancel window
-                    try? FileManager.default.removeItem(at: output)
-                    try? FileManager.default.removeItem(at: texture)
+                    for u in [output, texture, normalTexture, aoTexture].compactMap({ $0 }) {
+                        try? FileManager.default.removeItem(at: u)
+                    }
                     onFinish(.failure("Cancelled")); return
                 }
                 onFinish(.success)
@@ -82,9 +101,10 @@ final class PaintEngine {
     /// use the same strings the RGB path emits, so `mapPaintStage` maps them into the
     /// same reducer stages ("Baking textures" still matches the "Baking" prefix).
     @discardableResult
-    func paintPBR(meshURL: URL, imageURL: URL, output: URL, texture: URL, mrTexture: URL,
+    func paintPBR(meshURL: URL, highPolyMeshURL: URL? = nil, imageURL: URL, output: URL, texture: URL,
+                  mrTexture: URL, normalTexture: URL? = nil, aoTexture: URL? = nil,
                   weightsRoot: URL, res: Int, steps: Int, tex: Int, superres: Bool, quantize: Int,
-                  seed: UInt64,
+                  delight: Bool = false, obliqueViews: Bool = false, seed: UInt64,
                   viewsDir: URL,
                   onProgress: @escaping (String, Double?) -> Void,
                   onViews: @escaping (URL) -> Void,
@@ -98,14 +118,22 @@ final class PaintEngine {
             }
             let pipe = self.residentPipe(weightsRoot: weightsRoot, res: res, steps: steps,
                                           tex: tex, superres: superres, quantize: quantize,
-                                          onProgress: onProgress)
+                                          obliqueViews: obliqueViews, onProgress: onProgress)
             if run.cancelled { onFinish(.failure("Cancelled")); return }
+
+            var effectiveImageURL = imageURL
+            if delight {
+                let delighted = viewsDir.appendingPathComponent("delighted_ref.png")
+                if ImageDelighter.delight(imageURL: imageURL, to: delighted) {
+                    effectiveImageURL = delighted
+                }
+            }
 
             var viewIdx = 0
             let result: PBRPaintResult?
             do {
                 result = try pipe.paintPBR(
-                    mesh: loaded, imagePath: imageURL.path, guidance: 3.0, seed: seed,
+                    mesh: loaded, imagePath: effectiveImageURL.path, guidance: 3.0, seed: seed,
                     onProgress: { stage, frac in onProgress(stage, Double(frac)) },
                     isCancelled: { run.cancelled },
                     onViews: { data in
@@ -127,8 +155,18 @@ final class PaintEngine {
                                           uvs: result.uvs, to: output)
                 try result.albedoPNG.write(to: texture)
                 try result.metallicRoughnessPNG.write(to: mrTexture)
+                if let highPolyMeshURL, let normalTexture, let aoTexture, !run.cancelled {
+                    let bakeRes = tex >= 4096 ? 2048 : 1024
+                    DetailMapBaker.bakeToFiles(highPolyURL: highPolyMeshURL,
+                                               lowVerts: result.vertices, lowFaces: result.faces,
+                                               lowUVs: result.uvs, albedoPNG: result.albedoPNG,
+                                               resolution: bakeRes,
+                                               normalURL: normalTexture, aoURL: aoTexture)
+                }
                 if run.cancelled {                                // closed the post-write cancel window
-                    for u in [output, texture, mrTexture] { try? FileManager.default.removeItem(at: u) }
+                    for u in [output, texture, mrTexture, normalTexture, aoTexture].compactMap({ $0 }) {
+                        try? FileManager.default.removeItem(at: u)
+                    }
                     onFinish(.failure("Cancelled")); return
                 }
                 onFinish(.success)
@@ -145,7 +183,7 @@ final class PaintEngine {
     /// the Color and PBR checkpoints (different roots) — doesn't needlessly reload GBs.
     /// Must be called on `queue`.
     private func residentPipe(weightsRoot: URL, res: Int, steps: Int, tex: Int, superres: Bool,
-                              quantize: Int, onProgress: (String, Double?) -> Void) -> PaintPipeline {
+                              quantize: Int, obliqueViews: Bool, onProgress: (String, Double?) -> Void) -> PaintPipeline {
         let key = "\(weightsRoot.path)#\(superres)#\(quantize)"
         let pipe: PaintPipeline
         if cachedKey == key, let p = cachedPipe {
@@ -160,7 +198,7 @@ final class PaintEngine {
             cachedKey = key
             cachedPipe = pipe
         }
-        pipe.res = res; pipe.steps = steps; pipe.tex = tex
+        pipe.res = res; pipe.steps = steps; pipe.tex = tex; pipe.obliqueViews = obliqueViews
         return pipe
     }
 

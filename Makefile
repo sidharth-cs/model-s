@@ -6,7 +6,7 @@ XCODEBUILD := xcodebuild -project Modelr.xcodeproj -scheme Modelr \
 
 # Build (Debug) and launch the app
 run: build
-	open $(DERIVED)/Build/Products/Debug/Modelr.app
+	open "$(DERIVED)/Build/Products/Debug/Model S.app"
 
 # Regenerate the Xcode project from project.yml
 gen:
@@ -18,7 +18,7 @@ build: gen
 # Apple-silicon-only Release build (Float16 has no x86_64 slice)
 release: gen
 	$(XCODEBUILD) -configuration Release ARCHS=arm64 CODE_SIGNING_ALLOWED=YES build
-	@echo "app: $(DERIVED)/Build/Products/Release/Modelr2.app"
+	@echo "app: $(DERIVED)/Build/Products/Release/Model S.app"
 
 # Zip a signed Release app for distribution. `ditto` preserves the app bundle's
 # metadata and resource forks, unlike a plain `zip` invocation.
@@ -26,7 +26,7 @@ package: release
 	rm -rf dist
 	mkdir -p dist
 	ditto -c -k --sequesterRsrc --keepParent \
-		$(DERIVED)/Build/Products/Release/Modelr2.app dist/Modelr2.zip
+		"$(DERIVED)/Build/Products/Release/Model S.app" "dist/Model S.zip"
 
 test: gen
 	$(XCODEBUILD) CODE_SIGNING_ALLOWED=NO test

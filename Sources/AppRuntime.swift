@@ -32,8 +32,57 @@ final class AppRuntime {
     private(set) var lastShapeRunDetails: [Project.ID: RunDetails] = [:]
     private(set) var lastPaintRunDetails: [Project.ID: RunDetails] = [:]
 
+    // MARK: - batch queue (one-by-one: import → bg-remove → shape → paint)
+
+    struct BatchItem: Identifiable, Equatable, Codable {
+        enum Phase: Equatable, Codable {
+            case queued
+            case removingBackground
+            case generatingShape
+            case painting
+            case done
+            case failed(String)
+
+            var isTerminal: Bool {
+                switch self {
+                case .done, .failed: return true
+                default: return false
+                }
+            }
+
+            var label: String {
+                switch self {
+                case .queued: return "Queued"
+                case .removingBackground: return "Removing background…"
+                case .generatingShape: return "Generating shape…"
+                case .painting: return "Painting…"
+                case .done: return "Done"
+                case .failed: return "Failed"
+                }
+            }
+        }
+
+        let id: Project.ID
+        let imageURL: URL
+        let name: String
+        var phase: Phase
+    }
+
+    private(set) var batchItems: [BatchItem] = []
+    private(set) var isBatchRunning = false
+    @ObservationIgnored private var batchActiveIndex: Int? = nil
+    @ObservationIgnored private var batchRemoveBackground = true
+    @ObservationIgnored private var batchPaintEnabled = true
+    @ObservationIgnored private var batchExportDirectory: URL? = nil
+    @ObservationIgnored private var batchNormalizeAndGround = true
+
     @ObservationIgnored private let shapeEngine = ShapeEngine()
     @ObservationIgnored private let paintEngine = PaintEngine()
+    @ObservationIgnored private let trellisEngine = TrellisEngine()
+    private(set) var trellisRunningProject: Project.ID? = nil
+    private(set) var trellisStatus: String? = nil
+    private(set) var trellisLastOutputGLB: [Project.ID: URL] = [:]
+    @ObservationIgnored private var activeTrellisRun: TrellisEngine.Run? = nil
     @ObservationIgnored private let arbiter: EngineArbiter
     @ObservationIgnored private var downloads: DownloadManager!
     @ObservationIgnored private let bridge = EventBridge()
@@ -63,6 +112,7 @@ final class AppRuntime {
             configuration: .init(rootDir: ModelStore.modelsRoot),
             emit: { [bridge] event in bridge.send(event) })
         bridge.runtime = self
+        loadPersistedBatch()
     }
 
     /// Forwards events from background subsystems onto the main actor without
@@ -119,8 +169,347 @@ final class AppRuntime {
             let next = eventQueue.removeFirst()
             let effects = AppReducer.reduce(&state, next)
             for effect in effects { perform(effect) }
+            handleBatchEvent(next)
         }
         draining = false
+    }
+
+    // MARK: - batch queue orchestration
+
+    func startBatch(imageURLs: [URL], removeBackground: Bool,
+                    shapeModel: ShapeModel, shapeQuality: QualityPreset,
+                    paintEnabled: Bool, paintModel: PaintModel, paintQuality: PaintQuality,
+                    exportDirectory: URL? = nil, normalizeAndGround: Bool = true) {
+        guard !imageURLs.isEmpty, !isBatchRunning else { return }
+        batchRemoveBackground = removeBackground
+        batchPaintEnabled = paintEnabled
+        batchExportDirectory = exportDirectory
+        batchNormalizeAndGround = normalizeAndGround
+
+        var items: [BatchItem] = []
+        items.reserveCapacity(imageURLs.count)
+        for url in imageURLs {
+            let project = store.newProject()
+            let stem = url.deletingPathExtension().lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stem.isEmpty { store.rename(project.id, to: stem) }
+            store.setShapeModel(shapeModel, for: project.id)
+            store.setQuality(shapeQuality, for: project.id)
+            store.setAdvancedMode(false, for: project.id)
+            store.setPaintModel(paintModel, for: project.id)
+            store.setPaintQuality(paintQuality, for: project.id)
+            store.setPaintAdvanced(false, for: project.id)
+            items.append(BatchItem(id: project.id, imageURL: url,
+                                   name: stem.isEmpty ? project.name : stem, phase: .queued))
+        }
+        batchItems = items
+        batchActiveIndex = nil
+        isBatchRunning = true
+        persistBatch()
+        advanceBatch()
+    }
+
+    func resumeBatch() {
+        guard !isBatchRunning, batchItems.contains(where: { $0.phase == .queued }) else { return }
+        isBatchRunning = true
+        persistBatch()
+        advanceBatch()
+    }
+
+    func retryFailedBatch() {
+        guard !isBatchRunning else { return }
+        var any = false
+        for i in batchItems.indices {
+            if case .failed = batchItems[i].phase {
+                batchItems[i].phase = .queued
+                any = true
+            }
+        }
+        guard any else { return }
+        isBatchRunning = true
+        persistBatch()
+        advanceBatch()
+    }
+
+    var batchFailedCount: Int {
+        batchItems.filter { if case .failed = $0.phase { return true }; return false }.count
+    }
+
+    var batchHasQueued: Bool {
+        batchItems.contains { $0.phase == .queued }
+    }
+
+    private struct PersistedBatch: Codable {
+        var items: [BatchItem]
+        var removeBackground: Bool
+        var paintEnabled: Bool
+        var exportDirectoryPath: String?
+        var normalizeAndGround: Bool
+    }
+
+    private static var batchStateURL: URL {
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Modelr", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base.appendingPathComponent("batch_queue.json")
+    }
+
+    private func persistBatch() {
+        if batchItems.isEmpty {
+            try? FileManager.default.removeItem(at: Self.batchStateURL)
+            return
+        }
+        let snap = PersistedBatch(
+            items: batchItems,
+            removeBackground: batchRemoveBackground,
+            paintEnabled: batchPaintEnabled,
+            exportDirectoryPath: batchExportDirectory?.path,
+            normalizeAndGround: batchNormalizeAndGround
+        )
+        if let data = try? JSONEncoder().encode(snap) {
+            try? data.write(to: Self.batchStateURL, options: .atomic)
+        }
+    }
+
+    private func loadPersistedBatch() {
+        guard let data = try? Data(contentsOf: Self.batchStateURL),
+              let snap = try? JSONDecoder().decode(PersistedBatch.self, from: data),
+              !snap.items.isEmpty else { return }
+        batchRemoveBackground = snap.removeBackground
+        batchPaintEnabled = snap.paintEnabled
+        batchExportDirectory = snap.exportDirectoryPath.map { URL(fileURLWithPath: $0) }
+        batchNormalizeAndGround = snap.normalizeAndGround
+        // Reset any interrupted in-progress items back to queued so the user can Resume.
+        batchItems = snap.items.map { item in
+            var copy = item
+            if !copy.phase.isTerminal { copy.phase = .queued }
+            return copy
+        }
+    }
+
+    func cancelBatch() {
+        guard isBatchRunning else { return }
+        if let idx = batchActiveIndex, idx < batchItems.count {
+            let pid = batchItems[idx].id
+            cancelShape(pid)
+            cancelPaint(pid)
+            if !batchItems[idx].phase.isTerminal {
+                batchItems[idx].phase = .failed("Cancelled")
+            }
+        }
+        for i in batchItems.indices where !batchItems[i].phase.isTerminal {
+            batchItems[i].phase = .failed("Cancelled")
+        }
+        batchActiveIndex = nil
+        isBatchRunning = false
+        persistBatch()
+    }
+
+    func dismissBatchSummary() {
+        guard !isBatchRunning else { return }
+        batchItems = []
+        batchActiveIndex = nil
+        persistBatch()
+    }
+
+    // MARK: - TRELLIS.2 (O-Voxel) local runner
+
+    func runTrellis2(for projectID: Project.ID) {
+        guard trellisRunningProject == nil,
+              let project = store.project(projectID),
+              let imageURL = store.imageURL(for: project) else { return }
+        let dir = store.folder(for: projectID)
+        let prefix = dir.appendingPathComponent("trellis2_\(UUID().uuidString.prefix(8))")
+        trellisRunningProject = projectID
+        trellisStatus = "Starting TRELLIS.2 (O-Voxel)…"
+        let seed = project.seed ?? UInt64.random(in: 0..<UInt64(UInt32.max))
+        activeTrellisRun = trellisEngine.generateGLB(
+            imageURL: imageURL, outPrefix: prefix,
+            pipelineType: "512", textureSize: 1024, seed: seed,
+            onLog: { [weak self] line in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                Task { @MainActor in self?.trellisStatus = trimmed }
+            },
+            onFinish: { [weak self] result in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.trellisRunningProject = nil
+                    self.activeTrellisRun = nil
+                    switch result {
+                    case .success(let glbURL):
+                        self.trellisStatus = "TRELLIS.2 GLB ready: \(glbURL.lastPathComponent)"
+                        self.trellisLastOutputGLB[projectID] = glbURL
+                    case .failure(let error):
+                        self.trellisStatus = "TRELLIS.2 failed: \(error.localizedDescription)"
+                    }
+                }
+            }
+        )
+    }
+
+    func cancelTrellis2() {
+        activeTrellisRun?.cancel()
+        activeTrellisRun = nil
+        trellisRunningProject = nil
+        trellisStatus = nil
+    }
+
+    var batchCompletedCount: Int {
+        batchItems.filter { $0.phase.isTerminal }.count
+    }
+
+    var batchActiveItem: BatchItem? {
+        guard let idx = batchActiveIndex, idx < batchItems.count else { return nil }
+        return batchItems[idx]
+    }
+
+    private func advanceBatch() {
+        guard isBatchRunning else { return }
+        guard let nextIdx = batchItems.firstIndex(where: { $0.phase == .queued }) else {
+            batchActiveIndex = nil
+            isBatchRunning = false
+            persistBatch()
+            return
+        }
+        batchActiveIndex = nextIdx
+        let item = batchItems[nextIdx]
+        store.selection = item.id
+        batchItems[nextIdx].phase = batchRemoveBackground ? .removingBackground : .generatingShape
+        persistBatch()
+
+        // Import image + run Vision background removal asynchronously on next runloop turn
+        // so the sidebar/UI updates immediately before Vision processes the photo.
+        Task { @MainActor [weak self] in
+            guard let self, self.isBatchRunning, self.batchActiveIndex == nextIdx else { return }
+            self.store.setRemoveBackground(self.batchRemoveBackground, for: item.id)
+            self.store.setImage(fromURL: item.imageURL, for: item.id)
+            guard self.store.imageURL(for: self.store.project(item.id) ?? Project(name: "")) != nil else {
+                self.batchItems[nextIdx].phase = .failed("Couldn't import image.")
+                self.advanceBatch()
+                return
+            }
+            self.batchItems[nextIdx].phase = .generatingShape
+            self.requestGenerate(item.id)
+            if self.state.shapeState(item.id) == .idle {
+                self.batchItems[nextIdx].phase = .failed("Shape model unavailable.")
+                self.advanceBatch()
+            }
+        }
+    }
+
+    private func handleBatchEvent(_ event: AppEvent) {
+        guard isBatchRunning, let idx = batchActiveIndex, idx < batchItems.count else { return }
+        let activeID = batchItems[idx].id
+
+        switch event {
+        case .shapeCommitFinished(let project, _, let error) where project == activeID:
+            if let error {
+                batchItems[idx].phase = .failed(error)
+                advanceBatch()
+            } else if batchPaintEnabled {
+                batchItems[idx].phase = .painting
+                requestPaint(activeID)
+                if state.paintState(activeID) == .idle {
+                    autoExportBatchItem(projectID: activeID, name: batchItems[idx].name)
+                    batchItems[idx].phase = .done
+                    advanceBatch()
+                }
+            } else {
+                autoExportBatchItem(projectID: activeID, name: batchItems[idx].name)
+                batchItems[idx].phase = .done
+                advanceBatch()
+            }
+
+        case .shapeStaged(let project, _, let error) where project == activeID && error != nil:
+            batchItems[idx].phase = .failed(error ?? "Shape staging failed.")
+            advanceBatch()
+
+        case .shapeEngineFinished(let project, _, let result) where project == activeID:
+            switch result {
+            case .failure(let msg):
+                batchItems[idx].phase = .failed(msg)
+                advanceBatch()
+            case .cancelled:
+                batchItems[idx].phase = .failed("Cancelled")
+                advanceBatch()
+            case .success:
+                break // wait for shapeCommitFinished
+            }
+
+        case .paintCommitFinished(let project, _, let error) where project == activeID:
+            if error == nil {
+                autoExportBatchItem(projectID: activeID, name: batchItems[idx].name)
+            }
+            batchItems[idx].phase = error.map { .failed($0) } ?? .done
+            advanceBatch()
+
+        case .paintStaged(let project, _, let error) where project == activeID && error != nil:
+            batchItems[idx].phase = .failed(error ?? "Paint staging failed.")
+            advanceBatch()
+
+        case .paintUnwrapFinished(let project, _, let error) where project == activeID && error != nil:
+            batchItems[idx].phase = .failed(error ?? "Paint prep failed.")
+            advanceBatch()
+
+        case .paintEngineFinished(let project, _, let result) where project == activeID:
+            switch result {
+            case .failure(let msg):
+                batchItems[idx].phase = .failed(msg)
+                advanceBatch()
+            case .cancelled:
+                batchItems[idx].phase = .failed("Cancelled")
+                advanceBatch()
+            case .success:
+                break // wait for paintCommitFinished
+            }
+
+        default:
+            break
+        }
+    }
+
+    /// Exports the finished batch item's current generation as `<name>.glb` into
+    /// `batchExportDirectory` (with albedo, MR, normal, and AO maps embedded).
+    private func autoExportBatchItem(projectID: Project.ID, name: String) {
+        guard let dir = batchExportDirectory,
+              let project = store.project(projectID),
+              let content = store.currentViewerContent(for: project) else { return }
+        let meshURL: URL
+        let texture: URL?
+        let mr: URL?
+        let normal: URL?
+        let ao: URL?
+        switch content {
+        case .pbrMesh(let m, let albedo, let mrmap, let nrm, let aomap):
+            meshURL = m; texture = albedo; mr = mrmap; normal = nrm; ao = aomap
+        case .texturedMesh(let m, let tex, let nrm, let aomap):
+            meshURL = m; texture = tex; mr = nil; normal = nrm; ao = aomap
+        case .mesh(let m):
+            meshURL = m; texture = nil; mr = nil; normal = nil; ao = nil
+        case .points:
+            return
+        }
+        let safe = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = safe.isEmpty ? projectID.uuidString : safe
+        var dest = dir.appendingPathComponent("\(base).glb")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent("\(base)_\(suffix).glb")
+            suffix += 1
+        }
+        let normalize = batchNormalizeAndGround
+        DispatchQueue.global(qos: .utility).async {
+            try? MeshExporter.export(
+                meshURL: meshURL, texture: texture, metallicRoughness: mr,
+                normal: normal, ao: ao, normalizeAndGround: normalize,
+                format: .glb, to: dest
+            )
+        }
     }
 
     // MARK: - UI conveniences
@@ -402,12 +791,21 @@ final class AppRuntime {
                                           result: .failure("\(staged.settings.model.label) weights are no longer installed.")))
             return
         }
+        let adapterURL = ModelStore.shapeAdapterFile(for: staged.settings.model)
+        if staged.settings.model == .v21smd && adapterURL == nil {
+            dispatch(.shapeEngineFinished(project: project, token: token,
+                                          result: .failure("2.1 SMD adapter is no longer installed.")))
+            return
+        }
+        let extraURLs = store.project(project).map { store.extraImageURLs(for: $0) } ?? []
         let bridge = bridge
         var run: ShapeEngine.Run!
         run = shapeEngine.generate(
             imageURL: staged.input,
+            extraImageURLs: extraURLs,
             output: staged.mesh,
             weightsURL: weights,
+            adapterURL: adapterURL,
             quantize: staged.settings.quant.flag,
             steps: staged.settings.steps,
             guidance: Float(staged.settings.guidance),
@@ -478,21 +876,25 @@ final class AppRuntime {
         // Large → 2.1 PBR (albedo + metallic-roughness); Small → 2.0 Color (RGB).
         if staged.settings.model == .large {
             run = paintEngine.paintPBR(
-                meshURL: staged.engineMesh, imageURL: staged.image,
+                meshURL: staged.engineMesh, highPolyMeshURL: staged.shapeMesh, imageURL: staged.image,
                 output: staged.outMesh, texture: staged.outTexture, mrTexture: staged.outMR,
+                normalTexture: staged.outNormal, aoTexture: staged.outAO,
                 weightsRoot: weightsRoot,
                 res: staged.settings.res, steps: staged.settings.steps, tex: staged.settings.tex,
                 superres: staged.settings.superres, quantize: staged.settings.quant.flag,
+                delight: staged.settings.delight, obliqueViews: staged.settings.obliqueViews,
                 seed: staged.seed, viewsDir: viewsDir,
                 onProgress: onProgress, onViews: onViews, onFinish: onFinish)
         } else {
             run = paintEngine.paint(
-                meshURL: staged.engineMesh,      // decimated prep mesh when present (§4.5)
+                meshURL: staged.engineMesh, highPolyMeshURL: staged.shapeMesh,
                 imageURL: staged.image,
                 output: staged.outMesh, texture: staged.outTexture,
+                normalTexture: staged.outNormal, aoTexture: staged.outAO,
                 weightsRoot: weightsRoot,
                 res: staged.settings.res, steps: staged.settings.steps, tex: staged.settings.tex,
                 superres: staged.settings.superres, quantize: staged.settings.quant.flag,
+                delight: staged.settings.delight,
                 seed: staged.seed, viewsDir: viewsDir,
                 onProgress: onProgress, onViews: onViews, onFinish: onFinish)
         }

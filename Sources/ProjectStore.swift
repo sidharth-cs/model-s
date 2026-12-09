@@ -36,7 +36,7 @@ final class ProjectStore {
 
     private var indexFile: URL { rootDir.appendingPathComponent("projects.json") }
     private var projectsDir: URL { rootDir.appendingPathComponent("projects", isDirectory: true) }
-    private func folder(for id: Project.ID) -> URL {
+    func folder(for id: Project.ID) -> URL {
         projectsDir.appendingPathComponent(id.uuidString, isDirectory: true)
     }
 
@@ -125,16 +125,32 @@ final class ProjectStore {
             if FileManager.default.fileExists(atPath: tex.path) {
                 // PBR version: hand the viewer the albedo + metallic-roughness pair
                 // for physically-based lighting; Color versions stay flat-textured.
+                let normal = paintedNormalURL(for: project)
+                let ao = paintedAOURL(for: project)
                 if let mrName = gen.paintedMRFileName {
                     let mr = dir.appendingPathComponent(mrName)
                     if FileManager.default.fileExists(atPath: mr.path) {
-                        return .pbrMesh(mesh, albedo: tex, metallicRoughness: mr)
+                        return .pbrMesh(mesh, albedo: tex, metallicRoughness: mr, normal: normal, ao: ao)
                     }
                 }
-                return .texturedMesh(mesh, tex)
+                return .texturedMesh(mesh, tex, normal: normal, ao: ao)
             }
         }
         return .mesh(mesh)
+    }
+
+    func paintedNormalURL(for project: Project) -> URL? {
+        guard let gen = project.currentGeneration, gen.kind == .paint,
+              let name = gen.paintedNormalFileName else { return nil }
+        let url = folder(for: project.id).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func paintedAOURL(for project: Project) -> URL? {
+        guard let gen = project.currentGeneration, gen.kind == .paint,
+              let name = gen.paintedAOFileName else { return nil }
+        let url = folder(for: project.id).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     func selectGeneration(_ genID: UUID, for id: Project.ID) {
@@ -153,7 +169,8 @@ final class ProjectStore {
         let removedIDs = Set(toRemove.map { $0.id })
         func fileNames(_ gen: Generation) -> [String] {
             [gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
-             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName,
+             gen.paintedNormalFileName, gen.paintedAOFileName]
                 .compactMap { $0 }.filter { !$0.isEmpty }
         }
         // Paint versions share their input/source/mask snapshots with the shape they
@@ -343,6 +360,44 @@ final class ProjectStore {
     func setPaintSeed(_ s: UInt64?, for id: Project.ID) {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
         projects[i].paintSeed = s; save()
+    }
+    func setPaintDelight(_ on: Bool, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[i].paintDelight = on; save()
+    }
+    func setPaintOblique(_ on: Bool, for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        projects[i].paintOblique = on; save()
+    }
+    func addExtraImages(fromURLs urls: [URL], for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        let dir = folder(for: id)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for src in urls {
+            let ext = src.pathExtension.isEmpty ? "png" : src.pathExtension
+            let name = "extra_\(UUID().uuidString.prefix(8)).\(ext)"
+            let dest = dir.appendingPathComponent(name)
+            if (try? FileManager.default.copyItem(at: src, to: dest)) != nil {
+                projects[i].extraImageNames.append(name)
+            }
+        }
+        save()
+    }
+    func clearExtraImages(for id: Project.ID) {
+        guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
+        let dir = folder(for: id)
+        for name in projects[i].extraImageNames {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+        projects[i].extraImageNames = []
+        save()
+    }
+    func extraImageURLs(for project: Project) -> [URL] {
+        let dir = folder(for: project.id)
+        return project.extraImageNames.compactMap { name in
+            let url = dir.appendingPathComponent(name)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
     }
 
     // MARK: - image input
@@ -589,6 +644,9 @@ final class ProjectStore {
         /// The metallic-roughness map, written by the PBR (Large) path only. Always
         /// staged; left unwritten (and required-absent at commit) for the Color path.
         let outMR: URL
+        /// Optional tangent-space normal & AO maps baked from the high-poly shape.
+        let outNormal: URL
+        let outAO: URL
         let settings: PaintSettings
         /// The concrete seed this run uses (resolved from settings.seed or random).
         let seed: UInt64
@@ -632,10 +690,14 @@ final class ProjectStore {
         let outMesh = dir.appendingPathComponent("painted_\(paintID.uuidString).tmesh")
         let outTex = dir.appendingPathComponent("painted_\(paintID.uuidString)_texture.png")
         let outMR = dir.appendingPathComponent("painted_\(paintID.uuidString)_mr.png")
+        let outNormal = dir.appendingPathComponent("painted_\(paintID.uuidString)_normal.png")
+        let outAO = dir.appendingPathComponent("painted_\(paintID.uuidString)_ao.png")
         let prepMesh = dir.appendingPathComponent("painted_\(paintID.uuidString)_prep.mesh")
         try? FileManager.default.removeItem(at: outMesh)
         try? FileManager.default.removeItem(at: outTex)
         try? FileManager.default.removeItem(at: outMR)
+        try? FileManager.default.removeItem(at: outNormal)
+        try? FileManager.default.removeItem(at: outAO)
         try? FileManager.default.removeItem(at: prepMesh)
         clearPaintStreamFiles(for: id)
 
@@ -650,6 +712,7 @@ final class ProjectStore {
         return StagedPaintRun(project: id, paintID: paintID, source: shape,
                               shapeMesh: meshURL, prepMesh: prepMesh, image: paintInput,
                               outMesh: outMesh, outTexture: outTex, outMR: outMR,
+                              outNormal: outNormal, outAO: outAO,
                               settings: settings,
                               seed: settings.seed ?? UInt64.random(in: 0..<UInt64(UInt32.max)),
                               startedAt: Date())
@@ -694,6 +757,8 @@ final class ProjectStore {
             maskFileName: src.maskFileName,
             paintedTextureFileName: staged.outTexture.lastPathComponent,
             paintedMRFileName: staged.isPBR ? staged.outMR.lastPathComponent : nil,
+            paintedNormalFileName: sized(staged.outNormal) ? staged.outNormal.lastPathComponent : nil,
+            paintedAOFileName: sized(staged.outAO) ? staged.outAO.lastPathComponent : nil,
             kindRaw: "paint", sourceShapeID: src.id,
             paintModelRaw: s.model.rawValue,
             paintResRaw: s.res, paintStepsRaw: s.steps,
@@ -710,6 +775,8 @@ final class ProjectStore {
         try? FileManager.default.removeItem(at: staged.outMesh)
         try? FileManager.default.removeItem(at: staged.outTexture)
         try? FileManager.default.removeItem(at: staged.outMR)
+        try? FileManager.default.removeItem(at: staged.outNormal)
+        try? FileManager.default.removeItem(at: staged.outAO)
         try? FileManager.default.removeItem(at: staged.prepMesh)
         // Remove the per-run input snapshot only if we created one (it lives in
         // the project folder with the painted_ prefix).
@@ -786,7 +853,8 @@ final class ProjectStore {
             var referenced = Set<String>()
             for gen in project.generations {
                 for name in [gen.meshFileName, gen.inputFileName, gen.sourceFileName, gen.maskFileName,
-                             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName]
+                             gen.paintedMeshFileName, gen.paintedTextureFileName, gen.paintedMRFileName,
+                             gen.paintedNormalFileName, gen.paintedAOFileName]
                     .compactMap({ $0 }).filter({ !$0.isEmpty }) {
                     referenced.insert(name)
                 }

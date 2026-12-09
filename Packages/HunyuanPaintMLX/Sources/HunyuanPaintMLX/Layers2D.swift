@@ -97,7 +97,7 @@ public enum L2D {
         let h = groupNorm(x, w, "\(p).group_norm", groups: groups, eps: eps).reshaped([N, H * Wd, C])
         let q = linear(h, w, "\(p).to_q"), k = linear(h, w, "\(p).to_k"), v = linear(h, w, "\(p).to_v")
         let scale = 1.0 / Float(C).squareRoot()
-        let attn = softmax(matmul(q, k.transposed(0, 2, 1)) * scale, axis: -1)
+        let attn = softmax((matmul(q, k.transposed(0, 2, 1)) * scale).asType(.float32), axis: -1).asType(q.dtype)
         let out = linear(matmul(attn, v), w, "\(p).to_out").reshaped([N, H, Wd, C])
         return x + out
     }

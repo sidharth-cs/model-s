@@ -13,6 +13,7 @@ struct ProjectDetailView: View {
     @State private var showSettings = false
     @State private var showHistory = false
     @State private var showPaintSettings = false
+    @AppStorage("exportNormalizeGround") private var exportNormalizeGround = false
     @State private var editorInputs: MaskEditorInputs?
 
     // Touch-up editor state (controls live in the top toolbar while editing).
@@ -160,8 +161,8 @@ struct ProjectDetailView: View {
     private var paintExportSource: (mesh: URL, texture: URL, mr: URL?)? {
         guard !paintJob.isRunning else { return nil }
         switch texturedContent {
-        case .pbrMesh(let mesh, let albedo, let mr)?: return (mesh, albedo, mr)
-        case .texturedMesh(let mesh, let tex)?:       return (mesh, tex, nil)
+        case .pbrMesh(let mesh, let albedo, let mr, _, _)?: return (mesh, albedo, mr)
+        case .texturedMesh(let mesh, let tex, _, _)?:       return (mesh, tex, nil)
         default:                                      return nil
         }
     }
@@ -472,6 +473,16 @@ struct ProjectDetailView: View {
                                 Label(fmt.menuTitle, systemImage: fmt.icon)
                             }
                         }
+                        Divider()
+                        Button {
+                            startExport(meshURL: meshURL, texture: texture,
+                                        metallicRoughness: metallicRoughness,
+                                        lodFaceBudget: 15_000, format: .glb)
+                        } label: {
+                            Label("Lightweight LOD (GLB · 15k tris)", systemImage: "shippingbox")
+                        }
+                        Divider()
+                        Toggle("Ground on Y = 0 & Normalize Scale", isOn: $exportNormalizeGround)
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 12, weight: .semibold))
@@ -493,23 +504,30 @@ struct ProjectDetailView: View {
     }
 
     private func startExport(meshURL: URL, texture: URL?, metallicRoughness: URL? = nil,
-                             format: MeshExportFormat) {
+                             lodFaceBudget: Int? = nil, format: MeshExportFormat) {
         let panel = NSSavePanel()
         let safe = project.name
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        panel.nameFieldStringValue = "\(safe.isEmpty ? "model" : safe).\(format.ext)"
+        let lodSuffix = lodFaceBudget != nil ? "_lod15k" : ""
+        panel.nameFieldStringValue = "\(safe.isEmpty ? "model" : safe)\(lodSuffix).\(format.ext)"
         if let ut = UTType(filenameExtension: format.ext) { panel.allowedContentTypes = [ut] }
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.title = "Export \(format.ext.uppercased())"
+        panel.title = lodFaceBudget != nil ? "Export Lightweight GLB (15k tris)" : "Export \(format.ext.uppercased())"
+        let normalize = exportNormalizeGround
         panel.begin { response in
             guard response == .OK, let dest = panel.url else { return }
+            let normalURL = store.paintedNormalURL(for: project)
+            let aoURL = store.paintedAOURL(for: project)
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try MeshExporter.export(meshURL: meshURL, texture: texture,
                                             metallicRoughness: metallicRoughness,
+                                            normal: normalURL, ao: aoURL,
+                                            normalizeAndGround: normalize,
+                                            lodFaceBudget: lodFaceBudget,
                                             format: format, to: dest)
                     DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
                 } catch {
