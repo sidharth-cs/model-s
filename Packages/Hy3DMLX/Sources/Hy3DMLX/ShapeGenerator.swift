@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 import MLX
 
 /// High-level, app-facing entry point: load a 2mini checkpoint once, then turn a photo into a mesh
@@ -11,6 +12,9 @@ public final class ShapeGenerator {
     public let dino: DINOv2
     public let numLatents: Int
     public let isSMD: Bool
+    /// Last denoised shape latent, keyed by (image pixels + steps + guidance + seed + mode).
+    /// Re-decoding the same shape at a finer octree (e.g. 256 → 384/512) skips DiT denoising.
+    private var cachedLatent: (key: String, latent: MLXArray)?
     var guidanceEmbed: Bool { plain == nil && (dit?.guidanceEmbed ?? false) }
 
     /// Load a bundled 2mini checkpoint (single `.safetensors`) and build DiT + VAE + DINOv2.
@@ -240,6 +244,22 @@ public final class ShapeGenerator {
 
     public struct Progress: Sendable { public let stage: String; public let fraction: Float }
 
+    private static func latentCacheKey(pix: MLXArray, extraPix: [MLXArray], steps: Int,
+                                       guidance: Float, seed: UInt64, isSMD: Bool) -> String {
+        var h = SHA256()
+        var s = UInt64(steps).littleEndian, g = guidance.bitPattern.littleEndian, sd = seed.littleEndian
+        var smd: UInt8 = isSMD ? 1 : 0
+        withUnsafeBytes(of: &s) { h.update(bufferPointer: $0) }
+        withUnsafeBytes(of: &g) { h.update(bufferPointer: $0) }
+        withUnsafeBytes(of: &sd) { h.update(bufferPointer: $0) }
+        withUnsafeBytes(of: &smd) { h.update(bufferPointer: $0) }
+        for p in [pix] + extraPix {
+            let flat = p.asType(.float16).asArray(Float16.self)
+            flat.withUnsafeBytes { h.update(bufferPointer: $0) }
+        }
+        return h.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Full on-device pipeline: photo -> watertight mesh.
     /// `isCancelled` is polled per denoise step and at each stage boundary; returns nil if it fires.
     public func generate(image: CGImage, extraImages: [CGImage] = [],
@@ -250,30 +270,7 @@ public final class ShapeGenerator {
                          onProgress: ((Progress) -> Void)? = nil) -> Mesh? {
         guard let pix = Preprocess.dinoPixels(cgImage: image) else { return nil }
         if isCancelled() { return nil }
-        onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
-        // Multi-view conditioning: encode primary + any extra views (side/back) and
-        // concatenate their token sequences along axis 1 for cross-attention.
-        var viewEmbeds = [dino(pix)]
-        for extra in extraImages {
-            if isCancelled() { return nil }
-            if let epix = Preprocess.dinoPixels(cgImage: extra) {
-                viewEmbeds.append(dino(epix))
-            }
-        }
-        let embed = viewEmbeds.count == 1 ? viewEmbeds[0] : concatenated(viewEmbeds, axis: 1)
-        // Turbo/distilled and SMD models skip external CFG → conditional embedding only.
-        let cond: MLXArray
-        if guidanceEmbed || isSMD {
-            cond = embed
-        } else {
-            let uncondSingle = dino.unconditional(1)
-            let uncond = viewEmbeds.count == 1
-                ? uncondSingle
-                : concatenated(Array(repeating: uncondSingle, count: viewEmbeds.count), axis: 1)
-            cond = concatenated([embed, uncond], axis: 0)
-        }
-        eval(cond)
-        if isCancelled() { return nil }
+        let extraPix = extraImages.compactMap { Preprocess.dinoPixels(cgImage: $0) }
 
         let pipe: Pipeline
         if let plain {
@@ -283,33 +280,64 @@ public final class ShapeGenerator {
         } else {
             return nil
         }
-        let noise = Sampler.noise(numLatents: numLatents, seed: seed)
+
         let effectiveSteps = isSMD ? SMDShapeSchedule.steps.count : steps
-        // Decode a coarse preview from the in-progress latent at a few steps (a meshable
-        // surface emerges partway through denoising; earlier steps are skipped when empty).
-        let previewSteps: Set<Int> = onPreview == nil ? []
-            : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(effectiveSteps) * Float($0)).rounded()) })
-        let stepCallback: (Int, Int, MLXArray) -> Void = { i, n, curLat in
-            onProgress?(.init(stage: "Denoising (\(i)/\(n))", fraction: 0.1 + 0.6 * Float(i) / Float(n)))
-            if previewSteps.contains(i), let onPreview {
-                let g = pipe.gridSDFOctree(latents: curLat, resolution: 48)
-                let m = MarchingCubes.extract(grid: g, level: 0.0)
-                MLX.Memory.clearCache()
-                if !m.vertices.isEmpty && !m.faces.isEmpty { onPreview(m) }
-            }
-        }
+        let cacheKey = Self.latentCacheKey(pix: pix, extraPix: extraPix, steps: effectiveSteps,
+                                           guidance: guidance, seed: seed, isSMD: isSMD)
         let lat: MLXArray
-        if isSMD {
-            lat = pipe.denoiseSMD(cond: cond, noise: noise, isCancelled: isCancelled,
-                                  progress: stepCallback)
+        if let hit = cachedLatent, hit.key == cacheKey {
+            lat = hit.latent
         } else {
-            let sigmas = guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
-            lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
-                               guidanceEmbed: guidanceEmbed, isCancelled: isCancelled,
-                               progress: stepCallback)
+            onProgress?(.init(stage: "Conditioning image", fraction: 0.05))
+            // Multi-view conditioning: encode primary + any extra views (side/back) and
+            // concatenate their token sequences along axis 1 for cross-attention.
+            var viewEmbeds = [dino(pix)]
+            for epix in extraPix {
+                if isCancelled() { return nil }
+                viewEmbeds.append(dino(epix))
+            }
+            let embed = viewEmbeds.count == 1 ? viewEmbeds[0] : concatenated(viewEmbeds, axis: 1)
+            // Turbo/distilled and SMD models skip external CFG → conditional embedding only.
+            let cond: MLXArray
+            if guidanceEmbed || isSMD {
+                cond = embed
+            } else {
+                let uncondSingle = dino.unconditional(1)
+                let uncond = viewEmbeds.count == 1
+                    ? uncondSingle
+                    : concatenated(Array(repeating: uncondSingle, count: viewEmbeds.count), axis: 1)
+                cond = concatenated([embed, uncond], axis: 0)
+            }
+            eval(cond)
+            if isCancelled() { return nil }
+
+            let noise = Sampler.noise(numLatents: numLatents, seed: seed)
+            // Decode a coarse preview from the in-progress latent at a few steps (a meshable
+            // surface emerges partway through denoising; earlier steps are skipped when empty).
+            let previewSteps: Set<Int> = onPreview == nil ? []
+                : Set([0.4, 0.55, 0.7, 0.85].map { Int((Float(effectiveSteps) * Float($0)).rounded()) })
+            let stepCallback: (Int, Int, MLXArray) -> Void = { i, n, curLat in
+                onProgress?(.init(stage: "Denoising (\(i)/\(n))", fraction: 0.1 + 0.6 * Float(i) / Float(n)))
+                if previewSteps.contains(i), let onPreview {
+                    let g = pipe.gridSDFOctree(latents: curLat, resolution: 48)
+                    let m = MarchingCubes.extract(grid: g, level: 0.0)
+                    MLX.Memory.clearCache()
+                    if !m.vertices.isEmpty && !m.faces.isEmpty { onPreview(m) }
+                }
+            }
+            if isSMD {
+                lat = pipe.denoiseSMD(cond: cond, noise: noise, isCancelled: isCancelled,
+                                      progress: stepCallback)
+            } else {
+                let sigmas = guidanceEmbed ? Sampler.consistencySigmas(steps) : Sampler.flowMatchSigmas(steps)
+                lat = pipe.denoise(cond: cond, noise: noise, sigmas: sigmas, guidance: guidance,
+                                   guidanceEmbed: guidanceEmbed, isCancelled: isCancelled,
+                                   progress: stepCallback)
+            }
+            eval(lat); MLX.Memory.clearCache()        // release the denoise buffers before decode
+            if isCancelled() { return nil }
+            cachedLatent = (cacheKey, lat)
         }
-        eval(lat); MLX.Memory.clearCache()        // release the 30-step denoise buffers before decode
-        if isCancelled() { return nil }
 
         onProgress?(.init(stage: "Decoding shape", fraction: 0.72))
         let grid = octree ? pipe.gridSDFOctree(latents: lat, resolution: resolution)
