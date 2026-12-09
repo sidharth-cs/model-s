@@ -19,16 +19,25 @@ Last commit `c8f2dc3` adds, in `Packages/HunyuanPaintMLX`:
 3. CFG only on the first 60% of steps (`PaintPipeline.guidanceStepFraction = 0.6`).
 4. Metallic-roughness views upscaled with bilinear ×4 instead of RealESRGAN.
 
-**These 4 are built but NOT yet visually verified.**
+**Verified on the loon mascot** (project `48B98ADC-4D26-40C2-AE09-B0A50A995B67`, `input.png` has alpha; SMD mesh 23 s, 339k faces):
+- Front projection WORKS: front of the bake shows the actual photo (beanie, navy coat, buttons, face).
+- CFG truncation (#3) BROKE side views (pure noise) -> disabled: `guidanceStepFraction = 1` (commit after `c8f2dc3`).
+- Still bad: the generated side/back views are oversaturated (bright red hat band, rainbow noise, noisy background). This exists before projection/bake (see `*.views.png`), so it comes from diffusion.
 
 ## Next steps
+0. **Fix oversaturated side/back views (highest priority).** Suspects, test one at a time on the loon with the harness below (`TEST_RUNNER_PAINT_TAG=<name>`), compare `views.png`:
+   a. `PaintPipeline.perViewGuidance = false` (per-view guidance doubles CFG on sides to 6.0).
+   b. Lower `guidance` (paintPBR default 3.0) to 2.0.
+   c. Paint quantization: harness uses `quantBits: 8` (app default int8); try `quantBits: 0` (fp32 weights, needs ~16 GB).
+   d. Seam between pasted front photo and generated sides: consider shrinking the feather or excluding grazing texels (front weight already 1 vs 0.1 sides).
+   Keep whichever combination gives clean, photo-coloured sides; commit.
 1. **Verify paint** with the opt-in harness (Release, real weights):
    ```bash
    S=/tmp/modelS-check; mkdir -p $S/paint
-   P="$HOME/Library/Application Support/Modelr/projects/C0A8CB4B-083A-4DDD-A3AA-EFD59A5F7FCB"
+   P="$HOME/Library/Application Support/Modelr/projects/48B98ADC-4D26-40C2-AE09-B0A50A995B67"
    cd /Users/sid/Developer/ModelS/Packages/HunyuanPaintMLX
    TEST_RUNNER_RUN_LIVE_PAINT=1 TEST_RUNNER_PAINT_TAG=new TEST_RUNNER_PAINT_STEPS=15 TEST_RUNNER_PAINT_RES=512 \
-   TEST_RUNNER_PAINT_MESH=/private/tmp/claude-501/s/268253040522/scratchpad/lk/smd_256.glb \
+   TEST_RUNNER_PAINT_MESH=/private/tmp/claude-501/s/268253040522/scratchpad/loon/smd_256.glb \
    TEST_RUNNER_PAINT_IMAGE="$P/input.png" TEST_RUNNER_PAINT_OUT=$S/paint \
    xcodebuild test -scheme HunyuanPaintMLX -configuration Release ENABLE_TESTABILITY=YES \
      -destination platform=macOS -derivedDataPath $S/dd -only-testing:HunyuanPaintMLXTests/PaintLiveCompare
@@ -47,3 +56,6 @@ Last commit `c8f2dc3` adds, in `Packages/HunyuanPaintMLX`:
 ## Known facts
 - Paint must stay fp32 until step 2 succeeds. NAX (M5 neural accelerators) already active in vendored MLX 0.31.1.
 - SMD shape: ~26–35 s per asset in Release. Research report with more ideas: `/Users/sid/Desktop/video maker/reports/On device 3D speed and fidelity.md`.
+
+## Also pending (user request)
+Prepare for GitHub publishing (do NOT push without the user's OK): keep `LICENSE` (MIT, Zimeng Xiong) and add the user's copyright line; README credits (Modelr by Zimeng Xiong, Modelr2 fork by jfmiller52, Hunyuan3D-Swift) + list of Model S changes + note that weights are under the Tencent Hunyuan Community License (no EU/UK/South Korea; >1M MAU needs licence); remove hard-coded `/Users/sid/...` paths (TrellisEngine, opt-in tests) and this handover file; optionally change bundle id from `com.zimeng.Modelr2` while keeping the `Application Support/Modelr` folder.
