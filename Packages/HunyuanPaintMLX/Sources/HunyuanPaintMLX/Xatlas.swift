@@ -60,7 +60,7 @@ public func xatlasUnwrapCached(vertices: [Float], vertexCount: Int, faces: [UInt
     return uw
 }
 
-private let uvCacheMagic: UInt32 = 0x3143_5655 // "UVC1"
+private let uvCacheMagic: UInt32 = 0x3243_5655 // "UVC2" (padding=6, bilinear, blockAlign, res=2048)
 
 private func uvCacheKey(vertices: [Float], vertexCount: Int, faces: [UInt32], faceCount: Int) -> String {
     var hasher = SHA256()

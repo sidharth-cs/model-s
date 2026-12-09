@@ -409,11 +409,12 @@ public final class PaintPipeline {
         }
         if isCancelled() { return nil }
 
-        if projectReference, let front = elevs.indices.first(where: { elevs[$0] == 0 && azims[$0] == 0 }) {
+        if (matchReferenceColor || projectReference),
+           let front = elevs.indices.first(where: { elevs[$0] == 0 && azims[$0] == 0 }) {
             onProgress?("Matching reference", 0.92)
             let H = alb[front].dim(0)
             alb = ReferenceProjection.apply(views: alb, front: front, silhouette: R.silhouette(0, 0, H),
-                                            imagePath: imagePath)
+                                            imagePath: imagePath, pasteFront: projectReference)
             eval(alb)
         }
 
@@ -440,6 +441,8 @@ public final class PaintPipeline {
     nonisolated(unsafe) public static var perViewGuidance = false
     /// Fraction of denoise steps that run classifier-free guidance (1 = every step).
     nonisolated(unsafe) public static var guidanceStepFraction: Float = 1  // 0.6 left side views as pure noise
+    /// Colour-match generated views (per-channel mean/std) to the input photo without shifting pixels.
+    public var matchReferenceColor = true
     /// Paste the aligned input photo onto the front view before baking (off by default: perspective
     /// 2D photos drift off orthographic 3D sculpted features like eyes/beaks/buttons).
     public var projectReference = false

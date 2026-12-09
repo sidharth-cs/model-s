@@ -13,7 +13,10 @@ enum ReferenceProjection {
 
     /// views: albedo views [H,W,3] in [0,1]; index `front` is the azimuth-0 / elevation-0 view.
     /// silhouette: rendered mesh mask [H,W] for that view. Returns adjusted views (unchanged on skip).
-    static func apply(views: [MLXArray], front: Int, silhouette: MLXArray, imagePath: String) -> [MLXArray] {
+    /// When `pasteFront` is false, only per-channel mean/std colour matching is applied across all
+    /// views — preserving exact 3D geometry alignment with zero perspective ghosting.
+    static func apply(views: [MLXArray], front: Int, silhouette: MLXArray, imagePath: String,
+                      pasteFront: Bool = false) -> [MLXArray] {
         guard let dec = ImageX.decodeStraightRGBA(imagePath) else { return views }
         let H = views[front].dim(0), W = views[front].dim(1)
         let mask = silhouette.asType(.float32).reshaped([H * W]).asArray(Float.self)
@@ -83,14 +86,16 @@ enum ReferenceProjection {
         let gain = MLXArray((0 ..< 3).map { min(3, vp[$0] / vg[$0]) }).reshaped([1, 1, 3])
         let mgA = MLXArray(mg).reshaped([1, 1, 3]), mpA = MLXArray(mp).reshaped([1, 1, 3])
 
-        // Feather: silhouette coverage box-blurred, so the paste fades out before the outline.
-        let r = max(2, H / 128)
-        let soft = MeshRender.boxBlur(silhouette.asType(.float32).reshaped([H, W, 1]), r)
-        let feather = clip((soft - 0.5) * 2, min: 0, max: 1)
-        let pa = MLXArray(photo, [H, W, 4])
-        let alpha = pa[0..., 0..., 3...] * feather
         var out = views.map { v -> MLXArray in clip((v - mgA) * gain + mpA, min: 0, max: 1) }
-        out[front] = out[front] * (1 - alpha) + pa[0..., 0..., ..<3] * alpha
+        if pasteFront {
+            // Feather: silhouette coverage box-blurred, so the paste fades out before the outline.
+            let r = max(2, H / 128)
+            let soft = MeshRender.boxBlur(silhouette.asType(.float32).reshaped([H, W, 1]), r)
+            let feather = clip((soft - 0.5) * 2, min: 0, max: 1)
+            let pa = MLXArray(photo, [H, W, 4])
+            let alpha = pa[0..., 0..., 3...] * feather
+            out[front] = out[front] * (1 - alpha) + pa[0..., 0..., ..<3] * alpha
+        }
         return out
     }
 
