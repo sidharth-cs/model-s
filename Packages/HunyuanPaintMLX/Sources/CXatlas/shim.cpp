@@ -15,12 +15,9 @@ extern "C" XatlasResult* xatlas_unwrap(const float* positions, uint32_t vertexCo
     decl.indexFormat = xatlas::IndexFormat::UInt32;
     if (xatlas::AddMesh(atlas, decl) != xatlas::AddMeshError::Success) { xatlas::Destroy(atlas); return nullptr; }
     xatlas::ChartOptions chartOpts;
-    chartOpts.maxIterations = 2;
     xatlas::PackOptions packOpts;
-    packOpts.padding = 6;
+    packOpts.padding = 4;
     packOpts.bilinear = true;
-    packOpts.blockAlign = true;
-    packOpts.resolution = 2048;
     xatlas::Generate(atlas, chartOpts, packOpts);
     const xatlas::Mesh& m = atlas->meshes[0];
     XatlasResult* r = (XatlasResult*)malloc(sizeof(XatlasResult));

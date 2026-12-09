@@ -191,6 +191,47 @@ public final class MeshRender {
         return g00 * (1 - fr) * (1 - fc) + g01 * (1 - fr) * fc + g10 * fr * (1 - fc) + g11 * fr * fc
     }
 
+    /// Fast low-res UV coverage probe: returns the fraction of valid UV texels that are occluded
+    /// or grazing (>80°) across all given cameras. Used to auto-enable oblique views on complex meshes.
+    public func uncoveredFraction(_ elevs: [Float], _ azims: [Float], probeRes: Int = 192, eps: Float = 0.05) -> Float {
+        let T = probeRes
+        let (texPos3, texNrm3, uvMask) = uvRasterize(T)
+        let total = uvMask.asType(.float32).sum().item(Float.self)
+        guard total > 10 else { return 0 }
+        let K = T * T
+        let P = texPos3.reshaped([K, 3]), Nn = texNrm3.reshaped([K, 3])
+        let Pw = concatenated([P, ones([K, 1])], axis: 1)
+        let cosLo = cos(80.0 * Float.pi / 180)
+        let proj = MLXArray(projM, [4, 4])
+        let vertPosw = concatenated([vtxPos, ones([vtxPos.dim(0), 1])], axis: 1)
+        var seen = MLX.zeros([K], type: Bool.self)
+        for vi in 0..<elevs.count {
+            let mv = mvArray(elevs[vi], azims[vi])
+            let posCamAll = matmul(vertPosw, mv.transposed(1, 0))
+            let posClipAll = matmul(posCamAll, proj.transposed(1, 0))
+            let (fiD, baD) = SwiftRaster.rasterize(posClipAll, faceArr, T)
+            let depthMap = SwiftRaster.interpolate(posCamAll[0..., 2..<3], fiD, baD, faceArr).reshaped([K])
+            let covd = (fiD .> 0).reshaped([K])
+            let pc = matmul(Pw, mv.transposed(1, 0))
+            let pcp = matmul(pc, proj.transposed(1, 0))
+            let ndc0 = pcp[0..., 0] / pcp[0..., 3], ndc1 = pcp[0..., 1] / pcp[0..., 3]
+            let zc = pc[0..., 2]
+            let colF = (ndc0 * 0.5 + 0.5) * Float(T - 1) + 0.5
+            let rowF = (0.5 + 0.5 * ndc1) * Float(T - 1) + 0.5
+            let inside = (colF .>= 0) .&& (colF .<= Float(T - 1)) .&& (rowF .>= 0) .&& (rowF .<= Float(T - 1))
+            let ri = clip(rowF.asType(.int32), min: 0, max: Int32(T - 1))
+            let ci = clip(colF.asType(.int32), min: 0, max: Int32(T - 1))
+            let flat = ri * Int32(T) + ci
+            let vis = inside .&& take(covd, flat, axis: 0) .&& (abs(zc - take(depthMap, flat, axis: 0)) .< eps)
+            let camN = matmul(Nn, mv[0..<3, 0..<3].transposed(1, 0))
+            let nrm = sqrt(sum(camN * camN, axis: 1))
+            let cosv = -camN[0..., 2] / clip(nrm, min: 1e-8, max: Float.greatestFiniteMagnitude)
+            seen = seen .|| (vis .&& (cosv .> cosLo))
+        }
+        let covered = (seen .&& uvMask.reshaped([K])).asType(.float32).sum().item(Float.self)
+        return max(0, 1 - covered / total)
+    }
+
     /// Back-sample (gather) bake of several color sets sharing one geometry pass.
     /// viewSets: [set][view] = MLXArray [H,W,3]. Returns ([texture per set], covered mask).
     public func bakeMulti(_ viewSets: [[MLXArray]], _ elevs: [Float], _ azims: [Float],

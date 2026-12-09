@@ -226,7 +226,7 @@ enum PaintQuality: String, CaseIterable, Identifiable {
         switch self {
         case .fast: return 8
         case .balanced: return 10
-        case .high: return 15
+        case .high: return 12
         case .max: return 20
         }
     }

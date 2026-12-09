@@ -331,7 +331,13 @@ public final class PaintPipeline {
 
         onProgress?("Rendering control maps", 0.1)
         let dt = Self.pbrDTypes
-        let ctrl = zip(elevs, azims).map { R.renderControl($0.0, $0.1, res) }
+        // Auto-upgrade to the 8-view oblique rig if >6% of valid UV surface is occluded from the 6 cardinal views.
+        let useOblique = obliqueViews || (autoObliqueViews && R.uncoveredFraction(cardinalElevs, cardinalAzims) > Self.autoObliqueThreshold)
+        let runElevs = useOblique ? obliqueElevs : cardinalElevs
+        let runAzims = useOblique ? obliqueAzims : cardinalAzims
+        let runVW = useOblique ? obliqueVW : cardinalVW
+        let runBakeExp: Float = useOblique ? 8.0 : 6.0
+        let ctrl = zip(runElevs, runAzims).map { R.renderControl($0.0, $0.1, res) }
         let normals = ctrl.map { $0.0 }, positions = ctrl.map { $0.1 }
         func enc(_ imgs: [MLXArray]) -> MLXArray { vae.encodeMean((stacked(imgs) * 2 - 1).asType(dt.vae)) * sf }
         let normalLat = enc(normals).expandedDimensions(axis: 0).asType(dt.unet)               // [1,N,h,w,4]
@@ -340,7 +346,7 @@ public final class PaintPipeline {
         let di = imagenetNorm(prepRGB(imagePath, 518)).expandedDimensions(axis: 0).asType(dt.dino)
         let dinoHS = dino(di).asType(dt.unet)                                                   // [1,1370,1536]
         let posmap = stacked(positions).expandedDimensions(axis: 0)            // [1,N,res,res,3]
-        let N = elevs.count, h = res / 8
+        let N = runElevs.count, h = res / 8
         eval(normalLat, positionLat, refLat, dinoHS)
         if isCancelled() { return nil }
 
@@ -353,7 +359,7 @@ public final class PaintPipeline {
         let dinoZero = zeros(dinoTok.shape, dtype: dinoTok.dtype)
         let nb = 1 * 2 * N
         // Reference hunyuanpaintpbr CFG scales guidance per view by azimuth (front 1, sides/back 2).
-        let viewScale = MLXArray(azims.map { Self.perViewGuidance ? Self.camGuidanceScale($0) : 1 })
+        let viewScale = MLXArray(runAzims.map { Self.perViewGuidance ? Self.camGuidanceScale($0) : 1 })
             .reshaped([1, 1, N, 1, 1, 1])
         let condStep = PaintStep { sample, tArr in
             wrap.predict(sample.asType(dt.unet), tArr, normalLat: normalLat, positionLat: positionLat,
@@ -369,14 +375,22 @@ public final class PaintPipeline {
         let predictUncond = compile { (sample: MLXArray, tArr: MLXArray) -> MLXArray in
             uncondStep.call(sample, tArr)
         }
+        var cachedVu: MLXArray? = nil
         for (i, t) in ts.enumerated() {
             if isCancelled() { return nil }
             let tArr = MLXArray(Array(repeating: Float(t), count: nb))
             let vc = predictCond(latents, tArr)
-            // Guidance only shapes the early steps; the last ones just refine, so skip the
-            // unconditional pass there (saves ~(1 - guidanceStepFraction)/2 of the UNet calls).
+            // FasterCache-style uncond reuse: in the second half of denoising, alternate fresh and
+            // cached `vu` so CFG stays active on every view while skipping ~25% of uncond passes.
             if Float(i) < Self.guidanceStepFraction * Float(ts.count) {
-                let vu = predictUncond(latents, tArr)
+                let reuse = Self.fasterCacheReuse && i >= ts.count / 2 && (i % 2 == 1)
+                let vu: MLXArray
+                if reuse, let prev = cachedVu {
+                    vu = prev
+                } else {
+                    vu = predictUncond(latents, tArr)
+                    cachedVu = vu
+                }
                 latents = sched.step(vu + guidance * viewScale * (vc - vu), t, latents)
             } else {
                 latents = sched.step(vc, t, latents)
@@ -410,7 +424,7 @@ public final class PaintPipeline {
         if isCancelled() { return nil }
 
         if (matchReferenceColor || projectReference),
-           let front = elevs.indices.first(where: { elevs[$0] == 0 && azims[$0] == 0 }) {
+           let front = runElevs.indices.first(where: { runElevs[$0] == 0 && runAzims[$0] == 0 }) {
             onProgress?("Matching reference", 0.92)
             let H = alb[front].dim(0)
             alb = ReferenceProjection.apply(views: alb, front: front, silhouette: R.silhouette(0, 0, H),
@@ -419,7 +433,7 @@ public final class PaintPipeline {
         }
 
         onProgress?("Baking textures", 0.93)
-        let (texs, covered) = R.bakeMulti([alb, mr], elevs, azims, textureSize: tex, exp: bakeExp, weights: vw)
+        let (texs, covered) = R.bakeMulti([alb, mr], runElevs, runAzims, textureSize: tex, exp: runBakeExp, weights: runVW)
         let texA = MeshRender.inpaint(texs[0], covered), texM = MeshRender.inpaint(texs[1], covered)
         eval(texA, texM)
         if let p = debugPathPrefix {
@@ -441,6 +455,11 @@ public final class PaintPipeline {
     nonisolated(unsafe) public static var perViewGuidance = false
     /// Fraction of denoise steps that run classifier-free guidance (1 = every step).
     nonisolated(unsafe) public static var guidanceStepFraction: Float = 1  // 0.6 left side views as pure noise
+    /// FasterCache-style uncond reuse on alternating steps in the second half of denoising (~15% faster).
+    nonisolated(unsafe) public static var fasterCacheReuse = true
+    /// Automatically add ±30° oblique views when >6% of UV surface is occluded from the 6 cardinal views.
+    public var autoObliqueViews = true
+    nonisolated(unsafe) public static var autoObliqueThreshold: Float = 0.06
     /// Colour-match generated views (per-channel mean/std) to the input photo without shifting pixels.
     public var matchReferenceColor = true
     /// Paste the aligned input photo onto the front view before baking (off by default: perspective
