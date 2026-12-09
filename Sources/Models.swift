@@ -432,7 +432,7 @@ struct Project: Identifiable, Codable, Hashable {
 
     /// Paint weight packing. Unset projects use 8-bit so a 24 GB Mac can texture.
     var paintQuant: Quantization {
-        get { paintQuantRaw.flatMap(Quantization.init(rawValue:)) ?? .int8 }
+        get { paintQuantRaw.flatMap(Quantization.init(rawValue:)) ?? .full }
         set { paintQuantRaw = newValue.rawValue }
     }
     var paintDelight: Bool {

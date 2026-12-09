@@ -112,7 +112,7 @@ func runPaintQuantChecks() throws {
     try check(sibling.contains("/unet/"), sibling)
 
     let project = Project(name: "chair")
-    try checkEqual(project.resolvedPaintSettings.quant, Quantization.int8)
+    try checkEqual(project.resolvedPaintSettings.quant, Quantization.full)
     var advanced = project
     advanced.paintAdvanced = true
     advanced.paintQuant = .int4

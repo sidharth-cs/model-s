@@ -409,7 +409,8 @@ public final class PaintPipeline {
                               albedoPNG: albedoPNG, metallicRoughnessPNG: mrPNG)
     }
 
-    nonisolated(unsafe) public static var perViewGuidance = true
+    /// Per-view azimuth CFG multiplier (doubles side/back CFG to 6.0 and oversaturates them; keep off).
+    nonisolated(unsafe) public static var perViewGuidance = false
     /// Fraction of denoise steps that run classifier-free guidance (1 = every step).
     nonisolated(unsafe) public static var guidanceStepFraction: Float = 1  // 0.6 left side views as pure noise
     /// Paste the aligned input photo onto the front view before baking (see ReferenceProjection).

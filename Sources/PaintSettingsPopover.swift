@@ -186,7 +186,7 @@ struct PaintSettingsPopover: View {
                 set: { store.setPaintModel($0, for: projectID) })
     }
     private var quantIndex: Binding<Int> {
-        Binding(get: { Quantization.ordered.firstIndex(of: store.project(projectID)?.paintQuant ?? .int8) ?? 1 },
+        Binding(get: { Quantization.ordered.firstIndex(of: store.project(projectID)?.paintQuant ?? .full) ?? 2 },
                 set: { store.setPaintQuant(Quantization.ordered[$0], for: projectID) })
     }
     private var qualityIndex: Binding<Int> {
