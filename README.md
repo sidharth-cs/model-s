@@ -88,7 +88,7 @@ You need an Apple Silicon Mac running macOS 14 or later, Xcode, [XcodeGen](https
 ```sh
 brew install xcodegen
 xcodebuild -downloadComponent MetalToolchain
-git clone https://github.com/OWNER/REPO.git && cd REPO
+git clone https://github.com/sidharth-cs/model-s.git && cd model-s
 ```
 
 ```sh
@@ -118,9 +118,9 @@ Model weights are not part of this repository. The app downloads them at runtime
 
 ## Star history
 
-<a href="https://star-history.com/#OWNER/REPO&Date">
+<a href="https://star-history.com/#sidharth-cs/model-s&Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=OWNER/REPO&type=Date&theme=dark" />
-    <img alt="Star history chart for Model S" src="https://api.star-history.com/svg?repos=OWNER/REPO&type=Date" />
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=sidharth-cs/model-s&type=Date&theme=dark" />
+    <img alt="Star history chart for Model S" src="https://api.star-history.com/svg?repos=sidharth-cs/model-s&type=Date" />
   </picture>
 </a>
