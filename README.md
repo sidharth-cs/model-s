@@ -8,6 +8,8 @@
 
 A native macOS app for Apple Silicon that turns a single image into a PBR-textured 3D mesh with Hunyuan3D-2.1, running in-process on MLX Swift. No cloud, no Python, no uploads.
 
+<sub>Built on top of <a href="https://github.com/jfmiller52/Modelr2">Modelr2</a> by jfmiller52, a fork of <a href="https://github.com/ZimengXiong/Modelr">Modelr</a> by Zimeng Xiong.</sub>
+
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111?logo=apple&logoColor=white)](#quick-start)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-only-111?logo=apple&logoColor=white)](#quick-start)
 [![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org)
@@ -22,15 +24,10 @@ A native macOS app for Apple Silicon that turns a single image into a PBR-textur
 <br />
 
 <p align="center">
-  <img src="docs/media/showcase_loon.jpg" alt="Input photo → 2.1 SMD shape → PBR painted asset" />
+  <img src="docs/media/showcase.jpg" width="860" alt="Loon, otter and fox: input photo → 2.1 SMD shape → PBR painted asset" />
 </p>
 
-<p align="center"><sub>One photo → 339k-face mesh in ~23 s → 512 px PBR paint in under 3 min. Rendered from the exported GLB; M5, 24 GB.</sub></p>
-
-<p align="center">
-  <img src="docs/media/loon_views.jpg" alt="Six generated PBR views: front, sides, back, top, bottom" />
-</p>
-<p align="center"><sub>The six views the paint model generates before they're baked into the UV texture.</sub></p>
+<p align="center"><sub>Each row: one photo → ~23 s mesh → 512 px PBR paint in under 3 min. Unedited app output, rendered in Blender; M5, 24 GB.</sub></p>
 
 ---
 
@@ -123,7 +120,7 @@ On first launch, open **Settings → Models** and download the checkpoints you w
 
 ## Lineage & credits
 
-Model S stands on the shoulders of:
+Model S is built directly on **Modelr2**, which is itself a fork of **Modelr**. Everything after Modelr2 (the 2.1 SMD shape path, the fp16 + FasterCache paint, and the speed and bake work listed above) is new in Model S.
 
 ```
 Modelr  ──►  Modelr2  ──►  Model S
