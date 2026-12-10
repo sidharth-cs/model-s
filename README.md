@@ -12,12 +12,7 @@ A native Apple Silicon app that runs Hunyuan3D-2.1 in-process on MLX Swift. It g
 
 </div>
 
-<!-- DEMO VIDEO: after pushing, drag docs/media/demo.mp4 into this README in GitHub's web editor,
-     then replace the linked poster below with the https://github.com/user-attachments/assets/... URL it inserts. -->
-
-<p align="center">
-  <a href="docs/media/demo.mp4"><img src="docs/media/demo-poster.jpg" width="900" alt="Model S demo: a sea-otter photo becomes a mesh, then a painted PBR model. Click to play." /></a>
-</p>
+https://github.com/user-attachments/assets/028e6927-1b3d-4a84-a0be-7475d5632a40
 
 <p align="center"><sub>The whole run for one sea otter, recorded on an M5. Waiting is sped up 8–12×; orbiting the model plays in real time.</sub></p>
 
