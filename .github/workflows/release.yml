@@ -29,6 +29,10 @@ jobs:
           echo "$RUNNER_TEMP/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/xcodegen/xcodegen/bin/xcodegen" --version
 
+      - name: install metal toolchain
+        # Xcode 26 ships the Metal compiler as a separate download.
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
       - name: build ad-hoc signed release archive
         run: make package
 
