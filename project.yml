@@ -23,15 +23,13 @@ settings:
     ARCHS: arm64
     ONLY_ACTIVE_ARCH: "NO"
   configs:
-    # Debug ad-hoc signs so a machine without the team certificate can build.
+    # Ad-hoc signing so any Apple silicon Mac can build without a team certificate.
     debug:
       CODE_SIGN_IDENTITY: "-"
       DEVELOPMENT_TEAM: ""
     release:
-      DEVELOPMENT_TEAM: "W9C2P3N7Q2"
-      # This is intentionally an Apple Development certificate for the first
-      # release. GitHub Actions imports it from the release secrets.
-      CODE_SIGN_IDENTITY: "Apple Development"
+      CODE_SIGN_IDENTITY: "-"
+      DEVELOPMENT_TEAM: ""
 
 targets:
   Modelr:

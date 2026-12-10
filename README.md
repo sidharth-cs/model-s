@@ -78,7 +78,9 @@ The models, your photos and every intermediate file stay in `~/Library/Applicati
 
 ## Build it
 
-You need an Apple Silicon Mac running macOS 14 or later, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and Xcode's Metal toolchain.
+Any Apple Silicon Mac works, from M1 through M5, on macOS 14 or later. Older chips produce the same output, only more slowly. Memory is the real limit: every timing above was measured with 24 GB, and machines with less should start with the 8-bit shape model. Intel Macs are not supported, because MLX needs Apple Silicon.
+
+To build, you need Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and Xcode's Metal toolchain. Builds are ad-hoc signed, so you don't need an Apple developer account.
 
 ```sh
 brew install xcodegen
