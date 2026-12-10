@@ -14,3 +14,7 @@ vendor/*/.build/
 # screenshots live in docs/images/ and are committed explicitly.
 docs/e2e/
 .claude/
+
+# SwiftPM root build dir and packaged app zips
+.build/
+dist/

@@ -35,7 +35,7 @@ test: gen
 smoke: build
 	MODELR_UI_SMOKE=1 MODELR_SMOKE_MODEL=small \
 	MODELR_SMOKE_OUT=$(CURDIR)/docs/e2e/smoke-make \
-	$(DERIVED)/Build/Products/Debug/Modelr2.app/Contents/MacOS/Modelr2
+	"$(DERIVED)/Build/Products/Debug/Model S.app/Contents/MacOS/Model S"
 
 clean:
 	rm -rf $(DERIVED)

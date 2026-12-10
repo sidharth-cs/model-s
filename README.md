@@ -1,62 +1,152 @@
 <div align="center">
 
+<img src="docs/media/icon.png" width="128" alt="Model S app icon" />
+
 # Model S
 
-A native macOS Apple Silicon app that turns photos into textured PBR 3D meshes completely on-device using MLX Swift — with 4-step SMD Hunyuan3D-2.1 shape generation, fast fp16 PBR texture painting, and batch processing.
+**Photo in, textured 3D asset out, in about three minutes, entirely on your Mac.**
+
+A native macOS app for Apple Silicon that turns a single image into a PBR-textured 3D mesh with Hunyuan3D-2.1, running in-process on MLX Swift. No cloud, no Python, no uploads.
+
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111?logo=apple&logoColor=white)](#quick-start)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-only-111?logo=apple&logoColor=white)](#quick-start)
+[![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](https://swift.org)
+[![MLX](https://img.shields.io/badge/MLX-Swift-0A84FF)](https://github.com/ml-explore/mlx-swift)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E)](LICENSE)
 
 </div>
 
-## What is this?
+<!-- DEMO VIDEO: after pushing, drag docs/media/demo.mp4 into this README in GitHub's web editor
+     and replace this comment with the https://github.com/user-attachments/assets/... URL it inserts. -->
 
-**Model S** builds on [Modelr](https://github.com/ZimengXiong/Modelr) by [Zimeng Xiong](https://github.com/ZimengXiong) and the [Modelr2](https://github.com/jfmiller52/Modelr2) fork by [jfmiller52](https://github.com/jfmiller52). Everything runs locally in-process with MLX Swift — your photos and 3D assets never leave your Mac.
+<br />
 
-## Credits
+<p align="center">
+  <img src="docs/media/showcase_loon.jpg" alt="Input photo → 2.1 SMD shape → PBR painted asset" />
+</p>
 
-- **[Modelr](https://github.com/ZimengXiong/Modelr)** & **[Hunyuan3D-Swift](https://github.com/ZimengXiong/Hunyuan3D-Swift)** by **Zimeng Xiong** — original macOS app, reducer architecture, and MLX Swift shape/paint engines.
-- **[Modelr2](https://github.com/jfmiller52/Modelr2)** by **jfmiller52** — Hunyuan3D-2.1 shape slot, compiled denoise steps, and model selection fixes.
-- **[SMD-Hunyuan3D-2.1-Shape](https://huggingface.co/zjwfufu/SMD-Hunyuan3D-2.1-Shape)** — 4-step distilled shape adapter.
+<p align="center"><sub>One photo → 339k-face mesh in ~23 s → 512 px PBR paint in under 3 min. Rendered from the exported GLB; M5, 24 GB.</sub></p>
 
-## What’s New in Model S
+<p align="center">
+  <img src="docs/media/loon_views.jpg" alt="Six generated PBR views: front, sides, back, top, bottom" />
+</p>
+<p align="center"><sub>The six views the paint model generates before they're baked into the UV texture.</sub></p>
 
-### Shape Generation
-- **4-Step SMD Hunyuan3D-2.1 Shape (`2.1 SMD`):** Fuses the ~530 MB SMD adapter onto Hunyuan3D-2.1 Shape for ~25 s mesh generation on Apple Silicon without external CFG.
-- **Sparse MoE Routing (`PlainRoutedExperts`):** Computes only the top-2 routed experts per token instead of all 8.
-- **DiT Cross-Attention KV Cache:** Precomputes static cross-attention K/V once per run across all denoising steps.
-- **Shape Latent Reuse:** Caches the last denoised latent in memory so re-decoding at a finer octree (e.g. `256 → 384/512`) skips diffusion and finishes in seconds.
-- **Multi-View Shape Conditioning & Cleanup:** Supports optional extra reference views, floating-island removal, and crease-preserving Taubin smoothing.
+---
 
-### PBR Texture Painting
-- **Full `float16` PBR Paint (~1.85× faster, half RAM):** Runs UNet, VAE, DINOv2, and RealESRGAN in `float16` with `float32`-internal GroupNorm and softmax, verified pixel-identical to `float32` at full precision (`quantBits = 0`).
-- **FasterCache Uncond Reuse + 12-Step High Preset:** Alternates cached unconditional predictions in the second half of denoising for ~2-minute 512px PBR paints with clean side/back views.
-- **3D-Locked Photo Colour Match:** Matches per-channel mean/std of all generated views to the reference photo without shifting pixels off sculpted 3D geometry.
-- **Two-Band Bake, `xatlas` UV Gutter Padding & Auto Oblique Views:** Blends low-frequency colour across views with high-frequency detail from the best-facing view, adds 4 px `xatlas` bilinear padding, and automatically enables ±30° oblique views when >6% of the mesh is occluded.
-- **GPU Normal & Ambient Occlusion Baking:** Bakes tangent-space normal maps and 64-ray AO maps on Metal with live preview in the 3D viewport, plus bilinear 4× upscaling for metallic-roughness maps.
+## Why Model S
 
-### Workflow
-- **Batch Generate:** Queue multiple images for one-by-one background removal, 3D shape generation, PBR painting, and optional auto-export to GLB.
-- **Disk Caches:** Persistent caches for fused/quantized shape weights and `xatlas` UV unwraps.
+|  |  |
+|---|---|
+| **Fast** | 4-step distilled shape model: a full mesh in about 23 s, against several minutes for stock 30-step sampling. |
+| **Private** | Everything runs locally on MLX + Metal. Your images and models stay on your machine. |
+| **Production-ready output** | Watertight mesh, xatlas UVs, albedo + metallic-roughness + normal + AO maps, exported as GLB. |
+| **Native** | SwiftUI app with a live 3D viewport, batch queue and on-disk caches. No Python runtime, no server. |
 
-## Quick Start
+## Benchmarks
 
-Requires an Apple Silicon Mac, macOS 14+, Xcode, `xcodegen`, and the Metal toolchain:
+Apple M5, 24 GB. Times are wall-clock for one image.
+
+### Shape
+
+| Model | Steps | Denoise | Decode | Total | Faces |
+|---|---:|---:|---:|---:|---:|
+| Hunyuan3D-2.1 (stock, CFG)¹ | 30 | 336 s | 113 s | ~7.5 min | ~270k |
+| **2.1 SMD**, octree 256 | **4** | **15.9 s** | **6.7 s** | **≈ 23 s** | 339k |
+| 2.1 SMD, octree 384 | 4 | | | 45 s | 596k |
+| 2.1 SMD, octree 512 | 4 | | | 72 s | 1.06M |
+| Re-decode at 384/512 from cached latent | 0 | skipped | | seconds | |
+
+<sub>¹ Debug build, so an upper bound. The SMD rows are Release builds.</sub>
+
+### PBR paint (512 px, 6 views)
+
+| Pipeline | Steps | Time |
+|---|---:|---:|
+| fp32 baseline | 15 | ~5 min |
+| **fp16 + FasterCache (High preset)** | **12** | **~2 min 47 s**² |
+
+<sub>² Includes a fresh xatlas UV unwrap of a 330k-face mesh. Cached unwraps finish faster.</sub>
+
+## What's inside
+
+<details open>
+<summary><b>Shape generation</b></summary>
+
+- **2.1 SMD, 4-step shape.** Fuses the [SMD](https://huggingface.co/zjwfufu/SMD-Hunyuan3D-2.1-Shape) LoRA adapter onto Hunyuan3D-2.1 at load time. Sampling needs no CFG.
+- **Correct Hunyuan attention layout.** Q/K/V are split the same way the reference PyTorch does (a mixed head split). The standard split gives empty meshes from the distilled model.
+- **Sparse MoE routing.** Only the top-2 of 8 experts run per token.
+- **Cross-attention KV cache.** Image-conditioning K/V are computed once per run, not once per step.
+- **FlashVDM-style decoder.** fp16 geometry decoder with adaptive top-k key selection; about 28 % faster at the same face count.
+- **Fused kernels.** `MLXFast` layer/RMS norm and a compiled GELU, about 25 % faster per DiT step.
+- **Latent reuse.** Re-decode at a finer octree (256 → 384 → 512) without running diffusion again.
+- **Cleanup.** Floating-island removal and crease-preserving Taubin smoothing.
+</details>
+
+<details open>
+<summary><b>PBR texture painting</b></summary>
+
+- **fp16 paint pipeline.** UNet, VAE, DINOv2 and RealESRGAN run in fp16, with GroupNorm and softmax kept in fp32 internally. About 1.85× faster and half the memory.
+- **FasterCache.** The unconditional branch is reused in the second half of denoising, which gives a 12-step High preset.
+- **3D-locked colour match.** Generated views are matched to the reference photo's colour statistics without moving any pixels off the geometry.
+- **Two-band bake.** Low-frequency colour is blended across views; high-frequency detail comes from the view that faces each surface best. Grazing angles fall off softly.
+- **Auto oblique views.** ±30° views are added automatically when more than 6 % of the surface is occluded.
+- **GPU normal + AO bake.** Tangent-space normals and 64-ray AO on Metal, previewed live in the viewport.
+- **xatlas UVs** with 4 px bilinear gutter padding, cached on disk.
+</details>
+
+<details>
+<summary><b>Workflow</b></summary>
+
+- **Batch Generate.** Queue many images through background removal → shape → paint → GLB export, unattended.
+- **Persistent caches** for fused/quantized weights and UV unwraps, so a second run starts in seconds.
+- **In-app model manager** that downloads only the checkpoints you choose.
+</details>
+
+## Quick start
+
+Requirements: an Apple Silicon Mac, macOS 14+, Xcode, [`xcodegen`](https://github.com/yonaskolb/XcodeGen), and the Metal toolchain.
 
 ```sh
+brew install xcodegen
 xcodebuild -downloadComponent MetalToolchain
 ```
 
-Build and run:
-
 ```sh
-make
-make run
+git clone https://github.com/OWNER/REPO.git && cd REPO
+make run        # Debug build + launch
+make test       # unit test suite
+make release    # Apple Silicon Release build → .derived/Build/Products/Release/Model S.app
 ```
 
-- `make test` runs the full unit test suite (125 tests).
-- `make release` builds the Apple Silicon Release app (`Model S.app`).
+On first launch, open **Settings → Models** and download the checkpoints you want. **2.1 SMD** plus **PBR paint** is the recommended pair. Models and projects are stored in `~/Library/Application Support/Modelr/`.
 
-Open **Settings → Models** inside the app to download the checkpoints you want. App data and models live under `~/Library/Application Support/Modelr/`.
+## Lineage & credits
 
-## Licenses
+Model S stands on the shoulders of:
 
-- **App & Engine Code:** MIT License — Copyright (c) 2026 Zimeng Xiong; Copyright (c) 2026 Sidharth CS (Model S modifications). See [LICENSE](LICENSE).
-- **Model Weights:** Downloaded Hunyuan3D checkpoints are governed by the **Tencent Hunyuan 3D Community License** (not available in the EU, UK, or South Korea; commercial deployments above 1M monthly active users require a separate license from Tencent).
+```
+Modelr  ──►  Modelr2  ──►  Model S
+```
+
+- **[Modelr](https://github.com/ZimengXiong/Modelr)** and **[Hunyuan3D-Swift](https://github.com/ZimengXiong/Hunyuan3D-Swift)** by **[Zimeng Xiong](https://github.com/ZimengXiong)**: the original macOS app, its reducer architecture, and the MLX Swift shape/paint engines.
+- **[Modelr2](https://github.com/jfmiller52/Modelr2)** by **[jfmiller52](https://github.com/jfmiller52)**: the Hunyuan3D-2.1 shape slot, compiled denoise steps, and model-selection fixes.
+- **[SMD-Hunyuan3D-2.1-Shape](https://huggingface.co/zjwfufu/SMD-Hunyuan3D-2.1-Shape)** by zjwfufu: the 4-step distilled shape adapter.
+- **[Hunyuan3D-2.1](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1)** by Tencent Hunyuan: the shape and paint models.
+- **[MLX Swift](https://github.com/ml-explore/mlx-swift)** by Apple ML Research, and **[xatlas](https://github.com/jpcy/xatlas)**.
+
+## License
+
+- **Code:** MIT. Copyright © 2026 Zimeng Xiong; Copyright © 2026 Sidharth CS (Model S modifications). See [LICENSE](LICENSE).
+- **Model weights** are not included. They are downloaded at runtime and are governed by the **Tencent Hunyuan 3D Community License**, which:
+  - does not cover the EU, UK or South Korea;
+  - requires a separate licence from Tencent for products above 1M monthly active users.
+
+## Star history
+
+<a href="https://star-history.com/#OWNER/REPO&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=OWNER/REPO&type=Date&theme=dark" />
+    <img alt="Star history chart" src="https://api.star-history.com/svg?repos=OWNER/REPO&type=Date" />
+  </picture>
+</a>
