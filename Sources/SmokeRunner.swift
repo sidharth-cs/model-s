@@ -76,7 +76,8 @@ enum SmokeRunner {
         guard modelChoice == "small" || modelChoice == "large" else {
             throw fail("MODELR_SMOKE_MODEL must be small or large (got \(modelChoice))")
         }
-        let shapeModel: ShapeModel = modelChoice == "large" ? .large : .small
+        let shapeModel: ShapeModel = env["MODELR_SMOKE_SHAPE"].flatMap(ShapeModel.init(rawValue:))   // e.g. v21smd
+            ?? (modelChoice == "large" ? .large : .small)
         let paintModel: PaintModel = modelChoice == "large" ? .large : .small
         let needed = [shapeModel.modelID, paintModel.modelID]
 
@@ -125,6 +126,9 @@ enum SmokeRunner {
         store.rename(project.id, to: "Smoke \(modelChoice)")
         store.setShapeModel(shapeModel, for: project.id)
         store.setPaintModel(paintModel, for: project.id)
+        if let q = env["MODELR_SMOKE_PAINT_QUALITY"].flatMap(PaintQuality.init(rawValue:)) {
+            store.setPaintQuality(q, for: project.id)   // fast|balanced|high|max, for timing runs
+        }
         store.setImage(fromURL: URL(fileURLWithPath: imagePath), for: project.id)
         if let importError = store.importErrors[project.id] {
             throw fail("image import failed: \(importError)")

@@ -39,6 +39,9 @@ final class AppRuntime {
             case queued
             case removingBackground
             case generatingShape
+            /// Shape committed; paint runs after every shape is done, so the shape and
+            /// paint models each load once per batch instead of once per item.
+            case awaitingPaint
             case painting
             case done
             case failed(String)
@@ -55,6 +58,7 @@ final class AppRuntime {
                 case .queued: return "Queued"
                 case .removingBackground: return "Removing background…"
                 case .generatingShape: return "Generating shape…"
+                case .awaitingPaint: return "Waiting to paint"
                 case .painting: return "Painting…"
                 case .done: return "Done"
                 case .failed: return "Failed"
@@ -199,6 +203,10 @@ final class AppRuntime {
             store.setPaintModel(paintModel, for: project.id)
             store.setPaintQuality(paintQuality, for: project.id)
             store.setPaintAdvanced(false, for: project.id)
+            // Copy the photo in now so queued items show their image; background
+            // removal (Vision) is deferred until the item's turn.
+            store.setRemoveBackground(false, for: project.id)
+            store.setImage(fromURL: url, for: project.id)
             items.append(BatchItem(id: project.id, imageURL: url,
                                    name: stem.isEmpty ? project.name : stem, phase: .queued))
         }
@@ -210,7 +218,7 @@ final class AppRuntime {
     }
 
     func resumeBatch() {
-        guard !isBatchRunning, batchItems.contains(where: { $0.phase == .queued }) else { return }
+        guard !isBatchRunning, batchHasQueued else { return }
         isBatchRunning = true
         persistBatch()
         advanceBatch()
@@ -236,7 +244,7 @@ final class AppRuntime {
     }
 
     var batchHasQueued: Bool {
-        batchItems.contains { $0.phase == .queued }
+        batchItems.contains { $0.phase == .queued || $0.phase == .awaitingPaint }
     }
 
     private struct PersistedBatch: Codable {
@@ -283,7 +291,11 @@ final class AppRuntime {
         // Reset any interrupted in-progress items back to queued so the user can Resume.
         batchItems = snap.items.map { item in
             var copy = item
-            if !copy.phase.isTerminal { copy.phase = .queued }
+            switch copy.phase {
+            case .awaitingPaint, .painting: copy.phase = .awaitingPaint   // shape already committed
+            case _ where !copy.phase.isTerminal: copy.phase = .queued
+            default: break
+            }
             return copy
         }
     }
@@ -368,6 +380,11 @@ final class AppRuntime {
     private func advanceBatch() {
         guard isBatchRunning else { return }
         guard let nextIdx = batchItems.firstIndex(where: { $0.phase == .queued }) else {
+            // Phase 2: every shape is done, paint the items that are waiting.
+            if let paintIdx = batchItems.firstIndex(where: { $0.phase == .awaitingPaint }) {
+                startBatchPaint(paintIdx)
+                return
+            }
             batchActiveIndex = nil
             isBatchRunning = false
             persistBatch()
@@ -383,8 +400,11 @@ final class AppRuntime {
         // so the sidebar/UI updates immediately before Vision processes the photo.
         Task { @MainActor [weak self] in
             guard let self, self.isBatchRunning, self.batchActiveIndex == nextIdx else { return }
+            // Older persisted batches imported lazily; fall back for those.
+            if self.store.project(item.id)?.sourceImageName == nil {
+                self.store.setImage(fromURL: item.imageURL, for: item.id)
+            }
             self.store.setRemoveBackground(self.batchRemoveBackground, for: item.id)
-            self.store.setImage(fromURL: item.imageURL, for: item.id)
             guard self.store.imageURL(for: self.store.project(item.id) ?? Project(name: "")) != nil else {
                 self.batchItems[nextIdx].phase = .failed("Couldn't import image.")
                 self.advanceBatch()
@@ -399,6 +419,20 @@ final class AppRuntime {
         }
     }
 
+    private func startBatchPaint(_ idx: Int) {
+        batchActiveIndex = idx
+        let id = batchItems[idx].id
+        store.selection = id
+        batchItems[idx].phase = .painting
+        persistBatch()
+        requestPaint(id)
+        if state.paintState(id) == .idle {
+            autoExportBatchItem(projectID: id, name: batchItems[idx].name)
+            batchItems[idx].phase = .done
+            advanceBatch()
+        }
+    }
+
     private func handleBatchEvent(_ event: AppEvent) {
         guard isBatchRunning, let idx = batchActiveIndex, idx < batchItems.count else { return }
         let activeID = batchItems[idx].id
@@ -409,13 +443,8 @@ final class AppRuntime {
                 batchItems[idx].phase = .failed(error)
                 advanceBatch()
             } else if batchPaintEnabled {
-                batchItems[idx].phase = .painting
-                requestPaint(activeID)
-                if state.paintState(activeID) == .idle {
-                    autoExportBatchItem(projectID: activeID, name: batchItems[idx].name)
-                    batchItems[idx].phase = .done
-                    advanceBatch()
-                }
+                batchItems[idx].phase = .awaitingPaint
+                advanceBatch()
             } else {
                 autoExportBatchItem(projectID: activeID, name: batchItems[idx].name)
                 batchItems[idx].phase = .done
