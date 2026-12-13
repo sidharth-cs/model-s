@@ -102,11 +102,14 @@ public enum PBR {
         let normH2 = Attn.layerNorm(h, w, "\(t).norm2")
         h = Attn.attention(normH2, w, "\(t).attn2", heads: heads, dimHead: dimHead, context: context) + h
         if useDino, let dino = xattn.dino {
-            let d0 = dino.dim(0), d1 = dino.dim(1), d2 = dino.dim(2)
-            let dinoR = broadcast(dino.reshaped([d0, 1, d1, d2]), to: [d0, nPbr * n, d1, d2]).reshaped([d0 * nPbr * n, d1, d2])
+            // K/V of the DINO tokens are identical for every view and material: project once, then broadcast.
+            func perView(_ x: MLXArray) -> MLXArray {
+                let d0 = x.dim(0), d1 = x.dim(1), d2 = x.dim(2)
+                return broadcast(x.reshaped([d0, 1, d1, d2]), to: [d0, nPbr * n, d1, d2]).reshaped([d0 * nPbr * n, d1, d2])
+            }
             let q = L2D.linear(normH2, w, "\(p).attn_dino.to_q")
-            let k = L2D.linear(dinoR, w, "\(p).attn_dino.to_k")
-            let v = L2D.linear(dinoR, w, "\(p).attn_dino.to_v")
+            let k = perView(L2D.linear(dino, w, "\(p).attn_dino.to_k"))
+            let v = perView(L2D.linear(dino, w, "\(p).attn_dino.to_v"))
             h = L2D.linear(sdpaFlat(q, k, v, heads: heads, scale: scale), w, "\(p).attn_dino.to_out.0") + h
         }
         return Attn.feedForward(Attn.layerNorm(h, w, "\(t).norm3"), w, "\(t).ff") + h

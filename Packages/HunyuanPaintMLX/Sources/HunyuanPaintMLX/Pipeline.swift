@@ -317,8 +317,11 @@ public final class PaintPipeline {
                          onProgress: ((String, Float) -> Void)? = nil,
                          isCancelled: () -> Bool = { false },
                          onViews: ((Data) -> Void)? = nil) throws -> PBRPaintResult? {
+        let tStart = Date()
+        func mark(_ s: String) { print(String(format: "[paint] %6.1fs %@", Date().timeIntervalSince(tStart), s)); fflush(stdout) }
         onProgress?("Loading paint model", 0.02)
         let (vae, wrap, dino, srModel) = try loadPBR()
+        mark("models loaded")
         if isCancelled() { return nil }
 
         onProgress?("Unwrapping UVs", 0.05)
@@ -329,6 +332,7 @@ public final class PaintPipeline {
         let R = MeshRender(); R.loadMesh(V, uw.indices); R.setUV(uw.uvs, flipV: true)
         if isCancelled() { return nil }
 
+        mark("uv unwrapped")
         onProgress?("Rendering control maps", 0.1)
         let dt = Self.pbrDTypes
         // Auto-upgrade to the 8-view oblique rig if >6% of valid UV surface is occluded from the 6 cardinal views.
@@ -348,6 +352,7 @@ public final class PaintPipeline {
         let posmap = stacked(positions).expandedDimensions(axis: 0)            // [1,N,res,res,3]
         let N = runElevs.count, h = res / 8
         eval(normalLat, positionLat, refLat, dinoHS)
+        mark("conditioning ready, \(N) views")
         if isCancelled() { return nil }
 
         let (sig, ts) = uniPCSchedule(steps)
@@ -396,11 +401,15 @@ public final class PaintPipeline {
                 latents = sched.step(vc, t, latents)
             }
             eval(latents)
+            mark("step \(i+1)/\(steps)")
             onProgress?("Painting (\(i+1)/\(steps))", 0.15 + 0.6 * Float(i + 1) / Float(steps))
-            if let onViews, i % 3 == 2 || i == steps - 1 {
+            // Live preview costs a full 8-view VAE decode (~7 s): every 4th step only, and the
+            // final frame reuses the real decode below instead of decoding twice.
+            if let onViews, i % 4 == 3, i < steps - 1 {
                 let prev = clip((vae.decode((latents[0, 0] / sf).asType(dt.vae)).asType(.float32) + 1) / 2, min: 0, max: 1)   // albedo [N,H,W,3]
                 let grid = concatenated((0..<N).map { prev[$0] }, axis: 1)
                 if let d = pngData(grid) { onViews(d) }
+                mark("preview decoded")
             }
             MLX.Memory.clearCache()                    // release per-step UNet/decode buffers
         }
@@ -412,6 +421,8 @@ public final class PaintPipeline {
             return (0..<N).map { d[$0] }
         }
         var alb = decode(latents[0, 0]), mr = decode(latents[0, 1])
+        eval(alb + mr); mark("vae decoded")
+        if let onViews, let d = pngData(concatenated(alb, axis: 1)) { onViews(d) }
         if let p = debugPathPrefix { saveRGB(concatenated(alb, axis: 1), "\(p).views.png") }  // debug: albedo views grid
         if let sr = srModel {
             onProgress?("Super-resolving", 0.88)
@@ -420,6 +431,7 @@ public final class PaintPipeline {
             let linear4 = Upsample(scaleFactor: 4.0, mode: .linear(alignCorners: false))
             alb = alb.map(up); mr = mr.map { linear4($0.expandedDimensions(axis: 0))[0] }
             eval(alb[0])
+            eval(alb + mr); mark("super-res")
         }
         if isCancelled() { return nil }
 
@@ -432,6 +444,7 @@ public final class PaintPipeline {
             eval(alb)
         }
 
+        mark("views decoded, super-res, colour match")
         onProgress?("Baking textures", 0.93)
         let (texs, covered) = R.bakeMulti([alb, mr], runElevs, runAzims, textureSize: tex, exp: runBakeExp, weights: runVW)
         let texA = MeshRender.inpaint(texs[0], covered), texM = MeshRender.inpaint(texs[1], covered)
@@ -442,6 +455,7 @@ public final class PaintPipeline {
             saveRGB(concatenated(dbg, axis: 1), "\(p).rendercheck.png")
         }
         guard let albedoPNG = pngData(texA), let mrPNG = pngData(texM) else { return nil }
+        mark("baked + PNG encoded")
         var uvOut = uw.uvs
         for i in 0..<(uvOut.count / 2) { uvOut[i*2+1] = 1 - uvOut[i*2+1] }          // v-flip → viewer top-left
         onProgress?("Done", 1.0)
