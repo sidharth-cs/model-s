@@ -425,11 +425,16 @@ final class AppRuntime {
         store.selection = id
         batchItems[idx].phase = .painting
         persistBatch()
-        requestPaint(id)
-        if state.paintState(id) == .idle {
-            autoExportBatchItem(projectID: id, name: batchItems[idx].name)
-            batchItems[idx].phase = .done
-            advanceBatch()
+        // This runs inside the dispatch loop, where requestPaint's event only queues.
+        // Check on the next turn, once the reducer has taken it (same as the shape path);
+        // checking now saw .idle and marked every item done at once.
+        Task { @MainActor [weak self] in
+            guard let self, self.isBatchRunning, self.batchActiveIndex == idx else { return }
+            self.requestPaint(id)
+            if self.state.paintState(id) == .idle {
+                self.batchItems[idx].phase = .failed("Paint model unavailable.")
+                self.advanceBatch()
+            }
         }
     }
 
